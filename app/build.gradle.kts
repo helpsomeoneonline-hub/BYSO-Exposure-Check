@@ -20,8 +20,8 @@ android {
         applicationId = "tt.byso.expose"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         // Two Shodan keys, injected from GitHub secrets at build time. App rotates key1 -> key2.
         buildConfigField("String", "SHODAN_KEY_1", "\"${System.getenv("SHODAN_KEY_1") ?: ""}\"")

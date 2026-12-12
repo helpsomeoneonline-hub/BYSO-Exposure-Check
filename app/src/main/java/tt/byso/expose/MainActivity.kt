@@ -118,6 +118,8 @@ fun Screen(vm: MainViewModel = viewModel()) {
             null -> {}
         }
 
+        LiveCheckCard(s, vm)
+
         Spacer(Modifier.height(8.dp))
         Text(
             "Only check devices and networks you own or are allowed to test.",
@@ -138,6 +140,56 @@ private fun Header() {
             Text("Exposure Check", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
             Text("Is your camera open to the internet?", color = Color(0xFFCFEFF1), fontSize = 14.sp)
         }
+    }
+}
+
+@Composable
+private fun LiveCheckCard(s: UiState, vm: MainViewModel) {
+    Card {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Live check", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "Checks a port on your own connection right now. Your camera's video port is usually 554.",
+                color = Muted, fontSize = 12.sp
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = s.livePort,
+                    onValueChange = vm::setLivePort,
+                    label = { Text("Port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = Teal, focusedLabelColor = Teal, cursorColor = Teal
+                    ),
+                    modifier = Modifier.width(120.dp)
+                )
+                Spacer(Modifier.width(12.dp))
+                Button(
+                    onClick = vm::liveCheck,
+                    enabled = !s.liveBusy,
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = Color.White),
+                    modifier = Modifier.height(50.dp).weight(1f)
+                ) { Text(if (s.liveBusy) "Checking…" else "Live check", fontWeight = FontWeight.Bold) }
+            }
+            when (val r = s.liveResult) {
+                is LiveProbe.Result.Open -> LivePill("Port ${r.port} is OPEN on ${r.ip}", Danger)
+                is LiveProbe.Result.Closed -> LivePill("Port ${r.port} is closed on ${r.ip}", Ok)
+                is LiveProbe.Result.Failed -> LivePill(r.message, Muted)
+                null -> {}
+            }
+        }
+    }
+}
+
+@Composable
+private fun LivePill(text: String, tint: Color) {
+    Surface(shape = RoundedCornerShape(10.dp), color = tint) {
+        Text(
+            text, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
+        )
     }
 }
 

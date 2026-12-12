@@ -38,12 +38,12 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk out/ExposureCheck-1.0.apk
+          cp app/build/outputs/apk/release/app-release.apk out/ExposureCheck-1.1.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0
-          name: Exposure Check 1.0
-          files: out/ExposureCheck-1.0.apk
+          tag_name: v1.1
+          name: Exposure Check 1.1
+          files: out/ExposureCheck-1.1.apk
           fail_on_unmatched_files: true

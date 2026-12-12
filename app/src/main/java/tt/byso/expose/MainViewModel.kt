@@ -18,7 +18,10 @@ data class UiState(
     val busy: Boolean = false,
     val outcome: LookupOutcome? = null,
     val note: String = "",
-    val history: List<HistoryEntry> = emptyList()
+    val history: List<HistoryEntry> = emptyList(),
+    val livePort: String = "554",
+    val liveBusy: Boolean = false,
+    val liveResult: LiveProbe.Result? = null
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -75,6 +78,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { store.add(entry) }
             }
             _state.value = _state.value.copy(busy = false, outcome = outcome, note = "", history = store.load())
+        }
+    }
+
+    fun setLivePort(v: String) {
+        _state.value = _state.value.copy(livePort = v.filter { it.isDigit() }.take(5))
+    }
+
+    /** Live check — always against this connection's own public IP, never a typed one. */
+    fun liveCheck() {
+        val port = _state.value.livePort.toIntOrNull()
+        if (port == null || port !in 1..65535) {
+            _state.value = _state.value.copy(liveResult = LiveProbe.Result.Failed("Enter a port between 1 and 65535."))
+            return
+        }
+        _state.value = _state.value.copy(liveBusy = true, liveResult = null)
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val ownIp = client.myIp()
+                    ?: return@withContext LiveProbe.Result.Failed("Couldn't confirm your public IP, so the check didn't run.")
+                LiveProbe.check(ownIp, port)
+            }
+            _state.value = _state.value.copy(liveBusy = false, liveResult = result)
         }
     }
 

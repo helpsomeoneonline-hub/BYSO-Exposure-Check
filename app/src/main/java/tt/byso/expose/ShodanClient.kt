@@ -24,6 +24,35 @@ data class ExposureResult(
     val lastUpdate: String
 )
 
+/**
+ * Live TCP reachability check. By design it only ever targets the caller's own
+ * current public IP (fetched fresh from Shodan's myip), never a typed address,
+ * so it can't be aimed at other people's hosts. Like canyouseeme.org, it answers
+ * "is this port on my own connection open right now?".
+ */
+object LiveProbe {
+    sealed class Result {
+        data class Open(val ip: String, val port: Int) : Result()
+        data class Closed(val ip: String, val port: Int) : Result()
+        data class Failed(val message: String) : Result()
+    }
+
+    fun check(ownIp: String, port: Int): Result {
+        return try {
+            java.net.Socket().use { s ->
+                s.connect(java.net.InetSocketAddress(ownIp, port), 4000)
+                Result.Open(ownIp, port)
+            }
+        } catch (e: java.net.SocketTimeoutException) {
+            Result.Closed(ownIp, port)
+        } catch (e: java.net.ConnectException) {
+            Result.Closed(ownIp, port)
+        } catch (e: Exception) {
+            Result.Failed(e.message ?: "Could not run the check.")
+        }
+    }
+}
+
 sealed class LookupOutcome {
     data class Found(val result: ExposureResult) : LookupOutcome()
     /** 404 from Shodan = host not in its index = not visibly exposed. */
