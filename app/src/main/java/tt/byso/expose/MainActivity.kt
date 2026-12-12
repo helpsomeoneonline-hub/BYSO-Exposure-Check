@@ -63,7 +63,9 @@ fun Screen(vm: MainViewModel = viewModel()) {
             }
         }
 
-        // Step 1 — the IP
+        SearchBuilderCard()
+
+        // Existing IP check
         Card {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 StepTitle(1, "Which device")
@@ -105,9 +107,9 @@ fun Screen(vm: MainViewModel = viewModel()) {
 
         when (val o = s.outcome) {
             is LookupOutcome.NotIndexed -> ResultCard(
-                title = "Nothing visible",
-                tint = Ok,
-                body = "Shodan has no record of this IP. Nothing on it appears open to the public internet right now — that's the good result."
+                title = "No indexed results",
+                tint = Tangerine,
+                body = "Shodan has no record of this IP. This does not confirm security."
             )
             is LookupOutcome.Error -> ResultCard(
                 title = "Couldn't check",
@@ -240,8 +242,8 @@ private fun HistoryList(entries: List<HistoryEntry>, onClear: () -> Unit) {
                     Text(fmt.format(Date(e.time)), color = Muted, fontSize = 12.sp)
                 }
                 val (label, tint) = when {
-                    e.cameraOpen -> "Camera exposed" to Danger
-                    e.notIndexed -> "Clear" to Ok
+                    e.cameraOpen -> "Possible exposure" to Danger
+                    e.notIndexed -> "Not indexed" to Tangerine
                     else -> "${e.serviceCount} open" to Tangerine
                 }
                 Surface(shape = RoundedCornerShape(8.dp), color = tint) {
