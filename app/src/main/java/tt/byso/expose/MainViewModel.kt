@@ -1,6 +1,7 @@
 package tt.byso.expose
 
-import androidx.lifecycle.ViewModel
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -9,22 +10,31 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class Tab { CHECK, HISTORY }
+
 data class UiState(
+    val tab: Tab = Tab.CHECK,
     val ip: String = "",
     val busy: Boolean = false,
     val outcome: LookupOutcome? = null,
-    val note: String = ""
+    val note: String = "",
+    val history: List<HistoryEntry> = emptyList()
 )
 
-class MainViewModel : ViewModel() {
+class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private val client = ShodanClient(listOf(BuildConfig.SHODAN_KEY_1, BuildConfig.SHODAN_KEY_2))
+    private val store = HistoryStore(app)
 
-    private val _state = MutableStateFlow(UiState())
+    private val _state = MutableStateFlow(UiState(history = store.load()))
     val state: StateFlow<UiState> = _state.asStateFlow()
 
     val hasKey: Boolean =
         BuildConfig.SHODAN_KEY_1.isNotBlank() || BuildConfig.SHODAN_KEY_2.isNotBlank()
+
+    fun setTab(t: Tab) {
+        _state.value = _state.value.copy(tab = t)
+    }
 
     fun setIp(v: String) {
         _state.value = _state.value.copy(ip = v)
@@ -51,7 +61,25 @@ class MainViewModel : ViewModel() {
         _state.value = _state.value.copy(busy = true, outcome = null, note = "Checking Shodan…")
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) { client.lookup(ip) }
-            _state.value = _state.value.copy(busy = false, outcome = outcome, note = "")
+            if (outcome is LookupOutcome.Found || outcome is LookupOutcome.NotIndexed) {
+                val entry = when (outcome) {
+                    is LookupOutcome.Found -> HistoryEntry(
+                        ip = ip,
+                        time = System.currentTimeMillis(),
+                        serviceCount = outcome.result.services.size,
+                        cameraOpen = outcome.result.services.any { it.isCameraPort },
+                        notIndexed = false
+                    )
+                    else -> HistoryEntry(ip, System.currentTimeMillis(), 0, false, true)
+                }
+                withContext(Dispatchers.IO) { store.add(entry) }
+            }
+            _state.value = _state.value.copy(busy = false, outcome = outcome, note = "", history = store.load())
         }
+    }
+
+    fun clearHistory() {
+        store.clear()
+        _state.value = _state.value.copy(history = emptyList())
     }
 }

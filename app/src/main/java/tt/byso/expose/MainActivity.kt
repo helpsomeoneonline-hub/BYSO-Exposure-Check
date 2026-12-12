@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -21,6 +22,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import tt.byso.expose.ui.*
 
 class MainActivity : ComponentActivity() {
@@ -42,6 +46,13 @@ fun Screen(vm: MainViewModel = viewModel()) {
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Header()
+
+        TabBar(s.tab, vm::setTab)
+
+        if (s.tab == Tab.HISTORY) {
+            HistoryList(s.history, vm::clearHistory)
+            return@Column
+        }
 
         if (!vm.hasKey) {
             Card(containerColor = Color(0xFFFFF4E5)) {
@@ -128,6 +139,76 @@ private fun Header() {
             Text("Is your camera open to the internet?", color = Color(0xFFCFEFF1), fontSize = 14.sp)
         }
     }
+}
+
+@Composable
+private fun TabBar(tab: Tab, onTab: (Tab) -> Unit) {
+    Surface(shape = RoundedCornerShape(14.dp), color = Tray, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.padding(4.dp)) {
+            TabChip("Check", tab == Tab.CHECK, Modifier.weight(1f)) { onTab(Tab.CHECK) }
+            TabChip("History", tab == Tab.HISTORY, Modifier.weight(1f)) { onTab(Tab.HISTORY) }
+        }
+    }
+}
+
+@Composable
+private fun TabChip(label: String, active: Boolean, modifier: Modifier, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(11.dp),
+        color = if (active) Teal else Color.Transparent,
+        shadowElevation = if (active) 4.dp else 0.dp,
+        modifier = modifier
+            .padding(2.dp)
+            .height(40.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Text(label, color = if (active) Color.White else Muted, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun HistoryList(entries: List<HistoryEntry>, onClear: () -> Unit) {
+    val fmt = remember { SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault()) }
+    if (entries.isEmpty()) {
+        Card {
+            Text(
+                "No checks yet. Run a check and it'll be saved here.",
+                color = Muted, fontSize = 14.sp, modifier = Modifier.padding(16.dp)
+            )
+        }
+        return
+    }
+    entries.forEach { e ->
+        Card {
+            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(e.ip, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                    Text(fmt.format(Date(e.time)), color = Muted, fontSize = 12.sp)
+                }
+                val (label, tint) = when {
+                    e.cameraOpen -> "Camera exposed" to Danger
+                    e.notIndexed -> "Clear" to Ok
+                    else -> "${e.serviceCount} open" to Tangerine
+                }
+                Surface(shape = RoundedCornerShape(8.dp), color = tint) {
+                    Text(
+                        label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    OutlinedButton(
+        onClick = onClear,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, Danger),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
+        modifier = Modifier.fillMaxWidth().height(48.dp)
+    ) { Text("Clear history", fontWeight = FontWeight.Bold) }
 }
 
 @Composable
