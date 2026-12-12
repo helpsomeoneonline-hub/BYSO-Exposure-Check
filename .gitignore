@@ -1,0 +1,10 @@
+.gradle/
+build/
+local.properties
+.idea/
+*.iml
+.DS_Store
+captures/
+# Never commit the signing key — it lives only in the GitHub secret.
+signing/release.jks
+signing/release.jks.base64

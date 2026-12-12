@@ -1,0 +1,49 @@
+name: Build signed APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Restore signing keystore (single secret)
+        run: |
+          mkdir -p signing
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > signing/release.jks
+          echo "Keystore bytes: $(wc -c < signing/release.jks)"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Build release APK
+        env:
+          SHODAN_KEY_1: ${{ secrets.SHODAN_KEY_1 }}
+          SHODAN_KEY_2: ${{ secrets.SHODAN_KEY_2 }}
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Rename APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/ExposureCheck-1.0.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0
+          name: Exposure Check 1.0
+          files: out/ExposureCheck-1.0.apk
+          fail_on_unmatched_files: true
