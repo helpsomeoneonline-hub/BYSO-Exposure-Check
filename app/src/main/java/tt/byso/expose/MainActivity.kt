@@ -96,6 +96,15 @@ private fun buildFilterQuery(s: SearchSettings): String {
     if(s.keyword.isNotBlank()) q.add("\"" + s.keyword.trim() + "\"")
     return q.joinToString(" ")
 }
+private fun estimatedPages(total:Int):Int = ((total.coerceAtLeast(0).toLong()+99L)/100L).toInt()
+private fun chosenPages(raw:String,total:Int):Int {
+    val maximum=estimatedPages(total)
+    return if(maximum==0) 0 else (raw.toIntOrNull() ?: 1).coerceIn(1,maximum)
+}
+private fun estimatedRecords(total:Int,pages:Int):Int =
+    minOf(total.coerceAtLeast(0).toLong(),pages.coerceAtLeast(0).toLong()*100L).toInt()
+private fun formatted(n:Int):String = java.text.NumberFormat.getIntegerInstance().format(n)
+
 private class GuidedClient {
     private val keys = listOf(BuildConfig.SHODAN_KEY_1,BuildConfig.SHODAN_KEY_2).filter { it.isNotBlank() }
     private val http = OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS)
@@ -176,6 +185,7 @@ private fun GuidedExposure() {
     var status by remember { mutableStateOf("") }
     var count by remember { mutableStateOf<Int?>(null) }
     var reportCount by remember { mutableStateOf<Int?>(null) }
+    var pageInput by remember { mutableStateOf("5") }
     var importImages by remember { mutableStateOf(true) }
     var detect by remember { mutableStateOf(true) }
     var imageDuplicates by remember { mutableStateOf(true) }
@@ -197,7 +207,7 @@ private fun GuidedExposure() {
         prefs.edit().putString("history",JSONArray(history.map { it.json() }).toString())
             .putString("favourites",JSONArray(favourites.map { it.json() }).toString()).apply()
     }
-    fun invalidate(new:SearchSettings) { settings = new; count = null; status = "" }
+    fun invalidate(new:SearchSettings) { settings = new; count = null; reportCount=null; pageInput="5"; status = "" }
     fun choose(s:SearchSettings) { invalidate(s); selected=s.filters.keys; tab="New search" }
     fun save() {
         if(rememberSearch) {
@@ -210,10 +220,13 @@ private fun GuidedExposure() {
     fun share(json:Boolean) {
         val q=runCatching { buildFilterQuery(settings) }.getOrDefault("")
         val n=reportCount ?: count ?: 0
-        val p=(n.toLong()+99L)/100L
+        val p=estimatedPages(n)
+        val chosen=chosenPages(pageInput,n)
+        val estimate=estimatedRecords(n,chosen)
         val payload=if(json) JSONObject().put("query",q).put("matchingRecords",n).put("estimatedPages",p)
+            .put("selectedEstimatedPages",chosen).put("selectedEstimatedRecords",estimate)
             .put("localImages",photos.size).toString(2)
-        else "query,matching_records,estimated_pages,local_images\n\"" + q.replace("\"","\"\"") + "\"," + n + "," + p + "," + photos.size
+        else "query,matching_records,estimated_pages,selected_estimated_pages,selected_estimated_records,local_images\n\"" + q.replace("\"","\"\"") + "\"," + n + "," + p + "," + chosen + "," + estimate + "," + photos.size
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type="text/plain";putExtra(Intent.EXTRA_TEXT,payload)
         },"Export report"))
@@ -226,7 +239,7 @@ private fun GuidedExposure() {
             try {
                 val n=withContext(Dispatchers.IO) { client.count(snapshot) }
                 ensureActive()
-                reportCount=n; count=n
+                reportCount=n; count=n; pageInput=chosenPages(pageInput,n).toString()
                 logs=logs+("Count complete: "+n+" matching service records.")
                 finished=true
             } catch(e:CancellationException) { logs=logs+"Stopped by user.";throw e }
@@ -235,7 +248,10 @@ private fun GuidedExposure() {
         }
     }
     val titles = listOf("Search builder","Search configuration","Device & image options","Live processing","Results & gallery","Final report")
-    val available = count?.let { (it.toLong() + 99L).div(100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() } ?: 0
+    val available = estimatedPages(count ?: 0)
+    val selectedPages=chosenPages(pageInput,count ?: 0)
+    val recordEstimate=estimatedRecords(count ?: 0,selectedPages)
+    val pageEntryValid=if(available==0) true else pageInput.toIntOrNull()?.let { it in 1..available } == true
     val filtersPreview = runCatching { buildFilterQuery(settings) }.getOrNull()
     val query = filtersPreview?.takeIf { it.isNotBlank() }
     val scroll = rememberScrollState()
@@ -321,7 +337,7 @@ private fun GuidedExposure() {
                             OutlinedButton(enabled=query!=null&&!busy,onClick={
                                 val s=settings; busy=true;count=null;status="Checking syntax and count…"
                                 scope.launch {
-                                    try { val n=withContext(Dispatchers.IO){client.count(s)};count=n;status="Query accepted by Shodan." }
+                                    try { val n=withContext(Dispatchers.IO){client.count(s)};count=n;reportCount=null;pageInput=chosenPages(pageInput,n).toString();status="Query accepted by Shodan." }
                                     catch(e:Exception){status=e.message ?: "Could not count results."}
                                     finally {busy=false}
                                 }
@@ -335,10 +351,43 @@ private fun GuidedExposure() {
                 }
                 2 -> Panel {
                     StepHeading(2,"Search configuration")
-                    Text((count ?: 0).toString()+" matching records · "+available+" estimated pages",color=Teal,fontWeight=FontWeight.Bold)
-                    Text("Estimated pages are informational (up to 100 records per page).",color=Muted)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Stat("Matching records",formatted(count ?: 0),Modifier.weight(1f))
+                        Stat("Estimated pages",formatted(available),Modifier.weight(1f))
+                    }
+                    Text("Page estimate calculator",fontWeight=FontWeight.Bold,fontSize=18.sp)
+                    Text("Select an estimated number of pages (up to 100 records per page).",color=Muted,fontSize=13.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(enabled=selectedPages>1,onClick={pageInput=(selectedPages-1).toString()}){Text("−")}
+                        OutlinedTextField(value=pageInput,onValueChange={v->
+                            if(v.length<=9 && v.all { it.isDigit() }) pageInput=v
+                        },label={Text("Pages")},singleLine=true,enabled=available>0,isError=!pageEntryValid,
+                            keyboardOptions=androidx.compose.foundation.text.KeyboardOptions(keyboardType=androidx.compose.ui.text.input.KeyboardType.Number),
+                            modifier=Modifier.weight(1f))
+                        OutlinedButton(enabled=selectedPages<available,onClick={pageInput=(selectedPages+1).toString()}){Text("+")}
+                    }
+                    if(!pageEntryValid) Text("Enter a number from 1 to "+formatted(available)+".",color=Danger,fontSize=12.sp)
+                    listOf(1,5,10,25,50,100).filter { it<=available }.chunked(3).forEach { group ->
+                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                            group.forEach { p ->
+                                FilterChip(selected=pageEntryValid && selectedPages==p,onClick={pageInput=p.toString()},label={Text(p.toString())},modifier=Modifier.weight(1f),
+                                    colors=FilterChipDefaults.filterChipColors(selectedContainerColor=Teal,selectedLabelColor=Color.White))
+                            }
+                            repeat(3-group.size){Spacer(Modifier.weight(1f))}
+                        }
+                    }
+                    OutlinedButton(enabled=available>0,onClick={pageInput=available.toString()},modifier=Modifier.fillMaxWidth()){Text("All estimated pages")}
+                    Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                            Text("Estimated matching records",color=Muted,fontSize=14.sp)
+                            Text(if(pageEntryValid) formatted(recordEstimate) else "—",color=Teal,fontWeight=FontWeight.Bold,fontSize=30.sp)
+                            Text("Of "+formatted(count ?: 0)+" total records",color=Muted,fontSize=12.sp)
+                            LinearProgressIndicator(progress={if((count ?: 0)>0 && pageEntryValid) recordEstimate.toFloat()/(count ?: 1) else 0f},
+                                modifier=Modifier.fillMaxWidth(),color=Tangerine,trackColor=Color.White)
+                        }
+                    }
                     Text("Query credits for aggregate counts: 0",color=Ok,fontWeight=FontWeight.Bold)
-                    Text("This version reports aggregate search totals; it does not download lists of internet devices.",color=Muted,fontSize=13.sp)
+                    Text("This is a planning estimate only. No device pages or individual IP addresses are downloaded.",color=Muted,fontSize=13.sp)
                 }
                 3 -> Panel {
                     StepHeading(3,"Device & image options")
@@ -371,6 +420,7 @@ private fun GuidedExposure() {
                         StepHeading(5,"Search results")
                         Text("Matching service records: "+(reportCount ?: count ?: 0),fontSize=20.sp,fontWeight=FontWeight.Bold,color=Teal)
                         Text("Estimated pages: "+available,color=Muted)
+                        Text("Selected estimate: "+formatted(selectedPages)+" pages · "+formatted(recordEstimate)+" records",color=Teal)
                         Text("Aggregate results only. Individual device addresses are not collected.",color=Muted,fontSize=12.sp)
                     }
                     if(importImages) Panel {
@@ -392,7 +442,7 @@ private fun GuidedExposure() {
                 6 -> Panel {
                     StepHeading(6,"Final report")
                     Text("Session finished",fontSize=22.sp,fontWeight=FontWeight.Bold,color=Teal)
-                    Text("Matching records: "+(reportCount ?: count ?: 0)+"\nEstimated pages: "+available+"\nLocal images retained: "+photos.size)
+                    Text("Matching records: "+(reportCount ?: count ?: 0)+"\nEstimated pages: "+available+"\nSelected estimated pages: "+selectedPages+"\nSelected estimated records: "+recordEstimate+"\nLocal images retained: "+photos.size)
                     Text(logs.lastOrNull().orEmpty(),color=Muted)
                     OutlinedButton(onClick={share(false)},modifier=Modifier.fillMaxWidth()){Text("Share CSV")}
                     OutlinedButton(onClick={share(true)},modifier=Modifier.fillMaxWidth()){Text("Share JSON")}
@@ -402,11 +452,11 @@ private fun GuidedExposure() {
         }
         Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if(step>1) OutlinedButton(enabled=!busy,onClick={step--},shape=RoundedCornerShape(14.dp),modifier=Modifier.height(56.dp)){Text("Back")}
-            Button(enabled=!busy && when(step){1->count!=null && tab=="New search";4->finished;else->true},
+            Button(enabled=!busy && when(step){1->count!=null && tab=="New search";2->pageEntryValid;4->finished;else->true},
                 onClick={
                     if(step==1) save()
                     if(step==3) finished=false
-                    if(step==6) {step=1;count=null;reportCount=null;status="";photos=emptyList();finished=false;tab="New search"}
+                    if(step==6) {step=1;count=null;reportCount=null;pageInput="5";status="";photos=emptyList();finished=false;tab="New search"}
                     else step++
                 },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
                 colors=ButtonDefaults.buttonColors(containerColor=Tangerine,contentColor=Color(0xFF2A1100))) {
