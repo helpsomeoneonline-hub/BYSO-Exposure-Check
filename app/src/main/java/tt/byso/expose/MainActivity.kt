@@ -96,6 +96,48 @@ private fun buildFilterQuery(s: SearchSettings): String {
     if(s.keyword.isNotBlank()) q.add("\"" + s.keyword.trim() + "\"")
     return q.joinToString(" ")
 }
+private fun parseSearchText(raw:String):SearchSettings {
+    val input=raw.trim()
+    val q=if(input.startsWith("https://")||input.startsWith("http://")) {
+        val uri=Uri.parse(input)
+        require(uri.host in listOf("www.shodan.io","shodan.io") && uri.path=="/search") { "Paste a Shodan search URL." }
+        uri.getQueryParameter("query") ?: error("URL has no query.")
+    } else input
+    require(q.length in 1..1500) { "Enter a readable query." }
+    val tokens=Regex("""(?:[A-Za-z]+:)?(?:"[^"]*"|[^\s"]+)""").findAll(q).map { it.value }.toList()
+    require(tokens.joinToString(" ").replace(Regex("\\s+")," ") == q.trim().replace(Regex("\\s+")," ")) { "Unsupported query syntax." }
+    var s=SearchSettings()
+    val words=mutableListOf<String>()
+    val filters=linkedMapOf<String,String>()
+    for(t in tokens) {
+        val colon=t.indexOf(':')
+        if(colon>0 && !t.startsWith("\"")) {
+            val k=t.substring(0,colon).lowercase(Locale.ROOT)
+            val v=t.substring(colon+1).removeSurrounding("\"")
+            when(k) {
+                "country" -> s=s.copy(country=v.uppercase(Locale.ROOT))
+                "city" -> s=s.copy(city=v)
+                in filterNames -> { require(k !in filters) { "Repeated filters are not supported." };filters[k]=v }
+                else -> error("Unsupported filter: "+k)
+            }
+        } else words.add(t.removeSurrounding("\""))
+    }
+    require(words.size<=1) { "Use one keyword or quoted phrase." }
+    s=s.copy(keyword=words.firstOrNull().orEmpty(),filters=filters)
+    buildFilterQuery(s)
+    return s
+}
+private data class NamedPreset(val name:String,val search:SearchSettings,val pages:String) {
+    fun json()=JSONObject().put("name",name).put("search",search.json()).put("pages",pages)
+}
+private data class CountEntry(val query:String,val total:Int,val time:Long) {
+    fun json()=JSONObject().put("query",query).put("total",total).put("time",time)
+}
+private fun readObjects(raw:String?):List<JSONObject> = runCatching {
+    val arr=JSONArray(raw ?: "[]");(0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+}.getOrDefault(emptyList())
+private fun dateLabel(time:Long):String = if(time<=0) "Not checked yet" else java.text.DateFormat.getDateTimeInstance().format(java.util.Date(time))
+private data class ApiStatus(val slot:Int,val configured:Boolean,val plan:String="",val credits:Int?=null,val error:String="")
 private fun estimatedPages(total:Int):Int = ((total.coerceAtLeast(0).toLong()+99L)/100L).toInt()
 private fun chosenPages(raw:String,total:Int):Int {
     val maximum=estimatedPages(total)
@@ -106,31 +148,38 @@ private fun estimatedRecords(total:Int,pages:Int):Int =
 private fun formatted(n:Int):String = java.text.NumberFormat.getIntegerInstance().format(n)
 
 private class GuidedClient {
-    private val keys = listOf(BuildConfig.SHODAN_KEY_1,BuildConfig.SHODAN_KEY_2).filter { it.isNotBlank() }
+    private val keys = listOf(BuildConfig.SHODAN_KEY_1,BuildConfig.SHODAN_KEY_2)
     private val http = OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS)
         .readTimeout(20,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build()
     @Volatile private var active:Call? = null
     fun cancel() { active?.cancel() }
-    fun count(s:SearchSettings):Int {
+    fun configured(slot:Int)=keys.getOrNull(slot)?.isNotBlank()==true
+    private fun request(slot:Int,path:String,query:String?=null):JSONObject {
+        val key=keys.getOrNull(slot).orEmpty()
+        require(key.isNotBlank()) { "Selected API account is not configured." }
+        val builder=HttpUrl.Builder().scheme("https").host("api.shodan.io").addPathSegments(path).addQueryParameter("key",key)
+        if(query!=null) builder.addQueryParameter("query",query)
+        val call=http.newCall(Request.Builder().url(builder.build()).build())
+        active=call
+        try {
+            call.execute().use { r ->
+                if(!r.isSuccessful) error("Shodan HTTP "+r.code+". Check the selected API account.")
+                return JSONObject(r.body?.string().orEmpty())
+            }
+        } catch(e:java.io.IOException) { error("Network request failed. Check your connection.") }
+        finally { active=null }
+    }
+    fun count(s:SearchSettings,slot:Int):Int {
         val query=buildFilterQuery(s)
         require(query.isNotBlank()) { "Select at least one filter or enter a keyword." }
-        require(keys.isNotEmpty()) { "No Shodan key configured in this build." }
-        var message="Shodan request failed."
-        for(key in keys) {
-            val url=HttpUrl.Builder().scheme("https").host("api.shodan.io")
-                .addPathSegments("shodan/host/count").addQueryParameter("key",key)
-                .addQueryParameter("query",query).build()
-            val call=http.newCall(Request.Builder().url(url).build())
-            active=call
-            try {
-                call.execute().use { r ->
-                    if(r.isSuccessful) return JSONObject(r.body?.string().orEmpty()).getInt("total").coerceAtLeast(0)
-                    message="Shodan HTTP "+r.code+". Check your key, plan or filters."
-                    if(r.code !in listOf(401,403,429)) error(message)
-                }
-            } finally { active=null }
-        }
-        error(message)
+        return request(slot,"shodan/host/count",query).getInt("total").coerceAtLeast(0)
+    }
+    fun info(slot:Int):ApiStatus {
+        if(!configured(slot)) return ApiStatus(slot,false)
+        return runCatching {
+            val o=request(slot,"api-info")
+            ApiStatus(slot,true,o.optString("plan"),if(o.has("query_credits")&&!o.isNull("query_credits")) o.optInt("query_credits") else null)
+        }.getOrElse { ApiStatus(slot,true,error=it.message ?: "Account check failed.") }
     }
 }
 private data class LocalPhoto(val uri: Uri,val bitmap: Bitmap,val hash: String,val flagged: Boolean)
@@ -174,21 +223,36 @@ private fun GuidedExposure() {
     val client = remember { GuidedClient() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
-    var step by remember { mutableIntStateOf(1) }
+    val restored=remember { runCatching { JSONObject(prefs.getString("session","{}") ?: "{}") }.getOrDefault(JSONObject()) }
+    var step by remember { mutableIntStateOf(restored.optInt("step",1).coerceIn(1,3)) }
     var tab by remember { mutableStateOf("New search") }
-    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings())) }
+    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(restored.optJSONObject("search") ?: JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings())) }
     var history by remember { mutableStateOf(readSettings(prefs.getString("history","[]"))) }
     var favourites by remember { mutableStateOf(readSettings(prefs.getString("favourites","[]"))) }
     var selected by remember { mutableStateOf(settings.filters.keys.toSet()) }
     var rememberSearch by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
-    var count by remember { mutableStateOf<Int?>(null) }
+    var count by remember { mutableStateOf<Int?>(if(restored.has("count")&&!restored.isNull("count")) restored.optInt("count") else null) }
+    var lastChecked by remember { mutableLongStateOf(restored.optLong("checked",0L)) }
+    var account by remember { mutableIntStateOf(prefs.getInt("account",0).coerceIn(0,1)) }
+    var apiStatuses by remember { mutableStateOf(List(2){ApiStatus(it,client.configured(it))}) }
+    var apiOpen by remember { mutableStateOf(false) }
+    var extrasOpen by remember { mutableStateOf(false) }
+    var editMode by remember { mutableStateOf("") }
+    var editText by remember { mutableStateOf("") }
+    var editError by remember { mutableStateOf("") }
+    var presetName by remember { mutableStateOf("") }
+    var namedPresets by remember { mutableStateOf(readObjects(prefs.getString("named","[]")).mapNotNull { o -> o.optJSONObject("search")?.let { NamedPreset(o.optString("name"),SearchSettings.parse(it),o.optString("pages","5")) } }) }
+    var counts by remember { mutableStateOf(readObjects(prefs.getString("counts","[]")).map { CountEntry(it.optString("query"),it.optInt("total"),it.optLong("time")) }.filter { it.query.isNotBlank() }) }
+    var compareA by remember { mutableIntStateOf(0) }
+    var compareB by remember { mutableIntStateOf(1) }
+    var compareOpen by remember { mutableStateOf(false) }
     var reportCount by remember { mutableStateOf<Int?>(null) }
-    var pageInput by remember { mutableStateOf("5") }
-    var importImages by remember { mutableStateOf(true) }
-    var detect by remember { mutableStateOf(true) }
-    var imageDuplicates by remember { mutableStateOf(true) }
+    var pageInput by remember { mutableStateOf(restored.optString("pages","5")) }
+    var importImages by remember { mutableStateOf(restored.optBoolean("importImages",true)) }
+    var detect by remember { mutableStateOf(restored.optBoolean("detect",true)) }
+    var imageDuplicates by remember { mutableStateOf(restored.optBoolean("imageDuplicates",true)) }
     var job by remember { mutableStateOf<Job?>(null) }
     var logs by remember { mutableStateOf<List<String>>(emptyList()) }
     var finished by remember { mutableStateOf(false) }
@@ -207,7 +271,21 @@ private fun GuidedExposure() {
         prefs.edit().putString("history",JSONArray(history.map { it.json() }).toString())
             .putString("favourites",JSONArray(favourites.map { it.json() }).toString()).apply()
     }
-    fun invalidate(new:SearchSettings) { settings = new; count = null; reportCount=null; pageInput="5"; status = "" }
+    fun invalidate(new:SearchSettings) { settings = new; count = null; reportCount=null; lastChecked=0L; pageInput="5"; status = "" }
+    fun record(s:SearchSettings,n:Int) {
+        lastChecked=System.currentTimeMillis()
+        counts=(listOf(CountEntry(buildFilterQuery(s),n,lastChecked))+counts).take(100)
+        prefs.edit().putString("counts",JSONArray(counts.map { it.json() }).toString()).apply()
+    }
+    fun persistPresets() { prefs.edit().putString("named",JSONArray(namedPresets.map { it.json() }).toString()).apply() }
+    LaunchedEffect(settings,step,count,pageInput,lastChecked,importImages,detect,imageDuplicates,account,rememberSearch) {
+        val editor=prefs.edit().putInt("account",account)
+        if(rememberSearch) editor.putString("session",JSONObject().put("search",settings.json()).put("step",if(count==null) 1 else step.coerceAtMost(3))
+            .put("count",count ?: JSONObject.NULL).put("pages",pageInput).put("checked",lastChecked)
+            .put("importImages",importImages).put("detect",detect).put("imageDuplicates",imageDuplicates).toString())
+        else editor.remove("session")
+        editor.apply()
+    }
     fun choose(s:SearchSettings) { invalidate(s); selected=s.filters.keys; tab="New search" }
     fun save() {
         if(rememberSearch) {
@@ -237,9 +315,9 @@ private fun GuidedExposure() {
         val snapshot=settings
         job=scope.launch {
             try {
-                val n=withContext(Dispatchers.IO) { client.count(snapshot) }
+                val n=withContext(Dispatchers.IO) { client.count(snapshot,account) }
                 ensureActive()
-                reportCount=n; count=n; pageInput=chosenPages(pageInput,n).toString()
+                reportCount=n; count=n; record(snapshot,n); pageInput=chosenPages(pageInput,n).toString()
                 logs=logs+("Count complete: "+n+" matching service records.")
                 finished=true
             } catch(e:CancellationException) { logs=logs+"Stopped by user.";throw e }
@@ -295,6 +373,57 @@ private fun GuidedExposure() {
                     } else {
                         Panel {
                             StepHeading(1,"Build your search")
+                            OutlinedButton(enabled=!busy,onClick={apiOpen=!apiOpen},modifier=Modifier.fillMaxWidth()){Text("API accounts · API "+(account+1))}
+                            if(apiOpen) {
+                                Text("Select the paid account to use. Keys are not shown.",color=Muted,fontSize=12.sp)
+                                apiStatuses.forEach { a ->
+                                    Surface(color=Tray,shape=RoundedCornerShape(12.dp),modifier=Modifier.fillMaxWidth()) {
+                                        Column(Modifier.padding(12.dp)) {
+                                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                                RadioButton(selected=account==a.slot,enabled=a.configured&&!busy,onClick={account=a.slot})
+                                                Text("API "+(a.slot+1),fontWeight=FontWeight.Bold)
+                                            }
+                                            Text(if(!a.configured) "Not configured" else if(a.error.isNotBlank()) a.error else if(a.credits==null) "Configured · balance not checked" else "Query credits: "+formatted(a.credits)+(if(a.plan.isNotBlank()) " · "+a.plan else ""),color=Muted,fontSize=13.sp)
+                                        }
+                                    }
+                                }
+                                OutlinedButton(enabled=!busy,onClick={
+                                    busy=true;scope.launch { try { apiStatuses=withContext(Dispatchers.IO){(0..1).map { client.info(it) }} } finally {busy=false} }
+                                },modifier=Modifier.fillMaxWidth()){Text("Check both API accounts")}
+                            }
+                            OutlinedButton(enabled=!busy,onClick={extrasOpen=!extrasOpen},modifier=Modifier.fillMaxWidth()){Text("Search tools")}
+                            if(extrasOpen) {
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                    OutlinedButton(enabled=!busy,onClick={editMode="Import URL";editText="";editError=""},modifier=Modifier.weight(1f)){Text("Import URL")}
+                                    OutlinedButton(enabled=!busy,onClick={editMode="Edit query";editText=runCatching{buildFilterQuery(settings)}.getOrDefault("");editError=""},modifier=Modifier.weight(1f)){Text("Edit query")}
+                                }
+                                OutlinedButton(enabled=!busy&&query!=null,onClick={editMode="Save named preset";presetName="";editError=""},modifier=Modifier.fillMaxWidth()){Text("Save named preset")}
+                                if(namedPresets.isNotEmpty()) {
+                                    Text("Named presets",fontWeight=FontWeight.Bold)
+                                    namedPresets.forEach { n ->
+                                        Text(n.name,fontWeight=FontWeight.Medium)
+                                        Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                                            OutlinedButton(enabled=!busy,onClick={choose(n.search);pageInput=n.pages}){Text("Load")}
+                                            OutlinedButton(enabled=!busy,onClick={namedPresets=namedPresets-n;persistPresets()}){Text("Delete")}
+                                        }
+                                    }
+                                }
+                                OutlinedButton(enabled=!busy,onClick={compareOpen=!compareOpen},modifier=Modifier.fillMaxWidth()){Text("Count history & comparison")}
+                                if(compareOpen) {
+                                    if(counts.isEmpty()) Text("No saved counts yet.",color=Muted)
+                                    counts.take(12).forEachIndexed { i,e ->
+                                        Text(formatted(e.total)+" · "+dateLabel(e.time),fontWeight=FontWeight.Bold,fontSize=13.sp)
+                                        Text(e.query,color=Muted,fontSize=12.sp)
+                                        Row {
+                                            FilterChip(selected=compareA==i,onClick={compareA=i},label={Text("A")})
+                                            Spacer(Modifier.width(6.dp))
+                                            FilterChip(selected=compareB==i,onClick={compareB=i},label={Text("B")})
+                                        }
+                                    }
+                                    val aa=counts.getOrNull(compareA);val bb=counts.getOrNull(compareB)
+                                    if(aa!=null&&bb!=null&&compareA!=compareB) Text("A: "+formatted(aa.total)+" · B: "+formatted(bb.total)+" · Difference: "+formatted(bb.total-aa.total),color=Teal,fontWeight=FontWeight.Bold)
+                                }
+                            }
                             CountryPicker(settings.country,busy) { invalidate(settings.copy(country=it,city="")) }
                             RememberField("City (optional)",settings.city,history.map { it.city },busy) { invalidate(settings.copy(city=it)) }
                             Text("Tap to add filters",fontWeight=FontWeight.Bold)
@@ -337,12 +466,13 @@ private fun GuidedExposure() {
                             OutlinedButton(enabled=query!=null&&!busy,onClick={
                                 val s=settings; busy=true;count=null;status="Checking syntax and count…"
                                 scope.launch {
-                                    try { val n=withContext(Dispatchers.IO){client.count(s)};count=n;reportCount=null;pageInput=chosenPages(pageInput,n).toString();status="Query accepted by Shodan." }
+                                    try { val n=withContext(Dispatchers.IO){client.count(s,account)};count=n;record(s,n);reportCount=null;pageInput=chosenPages(pageInput,n).toString();status="Query accepted by Shodan." }
                                     catch(e:Exception){status=e.message ?: "Could not count results."}
                                     finally {busy=false}
                                 }
                             },modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp)) { Text(if(busy) "Checking…" else "Validate & count results") }
                             count?.let { Text(it.toString()+" matching records · "+available+" pages · count uses 0 query credits",color=Ok,fontWeight=FontWeight.Bold) }
+                            if(lastChecked>0L) Text("Last checked: "+dateLabel(lastChecked),color=Muted,fontSize=12.sp)
                             if(status.isNotBlank()) Text(status,color=Muted,fontSize=13.sp)
                             CheckLine("Remember search configuration",rememberSearch){rememberSearch=it}
                             OutlinedButton(enabled=query!=null&&!busy,onClick={val preset=settings;favourites=(listOf(preset)+favourites.filterNot { it==preset }).take(50);persist()}) { Text("Save favourite") }
@@ -456,7 +586,7 @@ private fun GuidedExposure() {
                 onClick={
                     if(step==1) save()
                     if(step==3) finished=false
-                    if(step==6) {step=1;count=null;reportCount=null;pageInput="5";status="";photos=emptyList();finished=false;tab="New search"}
+                    if(step==6) {step=1;count=null;reportCount=null;lastChecked=0L;pageInput="5";status="";photos=emptyList();finished=false;tab="New search"}
                     else step++
                 },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
                 colors=ButtonDefaults.buttonColors(containerColor=Tangerine,contentColor=Color(0xFF2A1100))) {
@@ -464,6 +594,23 @@ private fun GuidedExposure() {
             }
         }
     }
+    if(editMode.isNotBlank()) AlertDialog(onDismissRequest={editMode=""},title={Text(editMode)},text={
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            if(editMode=="Save named preset") OutlinedTextField(presetName,{presetName=it.take(80)},label={Text("Preset name")},singleLine=true)
+            else OutlinedTextField(editText,{editText=it.take(2000)},label={Text(if(editMode=="Import URL") "Shodan search URL" else "Readable query")},minLines=3,maxLines=6)
+            if(editError.isNotBlank()) Text(editError,color=Danger,fontSize=12.sp)
+        }
+    },confirmButton={TextButton(onClick={
+        runCatching {
+            if(editMode=="Save named preset") {
+                require(presetName.trim().isNotEmpty()) { "Enter a name." }
+                val name=presetName.trim()
+                namedPresets=(listOf(NamedPreset(name,settings,pageInput))+namedPresets.filterNot { it.name.equals(name,true) }).take(50)
+                persistPresets()
+            } else choose(parseSearchText(editText))
+            editMode=""
+        }.onFailure { editError=it.message ?: "Could not apply input." }
+    }){Text("Apply")}},dismissButton={TextButton(onClick={editMode=""}){Text("Cancel")}})
     preview?.let { p ->
         AlertDialog(onDismissRequest={preview=null},title={Text("Image preview")},text={
             Column {
