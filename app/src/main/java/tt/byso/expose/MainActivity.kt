@@ -335,6 +335,20 @@ private fun GuidedExposure() {
     var compareB by remember { mutableIntStateOf(1) }
     var compareOpen by remember { mutableStateOf(false) }
     var reportCount by remember { mutableStateOf<Int?>(null) }
+    var inventory by remember { mutableStateOf<List<String>>(emptyList()) }
+    var inventoryNote by remember { mutableStateOf("") }
+    var localPages by remember { mutableStateOf("5") }
+    var localLimit by remember { mutableStateOf("100") }
+    var localDelay by remember { mutableStateOf("0") }
+    var dedupeRows by remember { mutableStateOf(true) }
+    var localResults by remember { mutableStateOf<List<String>>(emptyList()) }
+    var processedRows by remember { mutableIntStateOf(0) }
+    var duplicateRows by remember { mutableIntStateOf(0) }
+    var processedPages by remember { mutableIntStateOf(0) }
+    var plannedPages by remember { mutableIntStateOf(0) }
+    var plannedRows by remember { mutableIntStateOf(0) }
+    var inventoryPaste by remember { mutableStateOf("") }
+    var inventoryDialog by remember { mutableStateOf(false) }
     var pageInput by remember { mutableStateOf(restored.optString("pages","5")) }
     var importImages by remember { mutableStateOf(restored.optBoolean("importImages",true)) }
     var detect by remember { mutableStateOf(restored.optBoolean("detect",true)) }
@@ -346,6 +360,36 @@ private fun GuidedExposure() {
     var photoNote by remember { mutableStateOf("") }
     var preview by remember { mutableStateOf<LocalPhoto?>(null) }
     var zoom by remember { mutableFloatStateOf(1f) }
+    fun acceptInventory(raw:String) {
+        val rows=raw.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.take(10001).toList()
+        require(rows.size<=10000 && rows.all { it.length<=500 }) { "Maximum 10,000 entries of 500 characters each." }
+        inventory=rows; localResults=emptyList();finished=false
+        inventoryNote=formatted(rows.size)+" local entries loaded."
+    }
+    val inventoryPicker=rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if(uri!=null) {
+            busy=true
+            scope.launch {
+                try {
+                    val raw=withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { stream ->
+                            val out=java.io.ByteArrayOutputStream()
+                            val buffer=ByteArray(8192)
+                            while(true) {
+                                val n=stream.read(buffer);if(n<0) break
+                                require(out.size()+n<=2*1024*1024) { "Inventory file exceeds 2 MB." }
+                                out.write(buffer,0,n)
+                            }
+                            out.toString("UTF-8")
+                        } ?: error("Could not read inventory.")
+                    }
+                    acceptInventory(raw)
+                } catch(e:CancellationException){throw e}
+                  catch(e:Exception){inventoryNote=e.message ?: "Could not import inventory."}
+                finally {busy=false}
+            }
+        }
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         scope.launch {
             val loaded = withContext(Dispatchers.IO) { uris.take(20).mapNotNull { loadPhoto(context,it,detect) } }
@@ -389,7 +433,8 @@ private fun GuidedExposure() {
         val estimate=estimatedRecords(n,chosen)
         val payload=if(json) JSONObject().put("query",q).put("matchingRecords",n).put("estimatedPages",p)
             .put("selectedEstimatedPages",chosen).put("selectedEstimatedRecords",estimate)
-            .put("localImages",photos.size).toString(2)
+            .put("localImages",photos.size).put("localEntriesExamined",processedRows).put("localDuplicates",duplicateRows)
+            .put("localPagesProcessed",processedPages).put("localResults",JSONArray(localResults)).toString(2)
         else "query,matching_records,estimated_pages,selected_estimated_pages,selected_estimated_records,local_images\n\"" + q.replace("\"","\"\"") + "\"," + n + "," + p + "," + chosen + "," + estimate + "," + photos.size
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
             type="text/plain";putExtra(Intent.EXTRA_TEXT,payload)
@@ -397,21 +442,46 @@ private fun GuidedExposure() {
     }
     fun start() {
         if(busy) return
-        busy=true;finished=false;reportCount=null;logs=listOf("Requesting aggregate search count.")
-        val snapshot=settings
+        val source=inventory.toList()
+        val pageCap=(localPages.toIntOrNull() ?: 0).coerceIn(0,100)
+        val rowCap=(localLimit.toIntOrNull() ?: 0).coerceIn(0,10000)
+        val pause=(localDelay.toLongOrNull() ?: 0L).coerceIn(0L,5000L)
+        val dedupe=dedupeRows
+        val batches=source.take(pageCap*100).chunked(100)
+        busy=true;finished=false;reportCount=count;localResults=emptyList()
+        processedRows=0;duplicateRows=0;processedPages=0;plannedPages=batches.size;plannedRows=source.take(pageCap*100).size
+        logs=listOf("Processing local inventory only. No remote devices contacted.")
         job=scope.launch {
             try {
-                val n=withContext(Dispatchers.IO) { client.count(snapshot,account) }
-                ensureActive()
-                reportCount=n; count=n; record(snapshot,n); pageInput=chosenPages(pageInput,n).toString()
-                logs=logs+("Count complete: "+n+" matching service records.")
+                val seen=mutableSetOf<String>()
+                val retained=mutableListOf<String>()
+                for((i,batch) in batches.withIndex()) {
+                    ensureActive()
+                    for(row in batch) {
+                        ensureActive()
+                        if(retained.size>=rowCap) break
+                        processedRows++
+                        val repeat=!seen.add(row)
+                        if(repeat) duplicateRows++
+                        if(!dedupe || !repeat) retained.add(row)
+                    }
+                    processedPages=i+1
+                    localResults=retained.toList()
+                    logs=logs+("Local page "+processedPages+": "+processedRows+" examined, "+retained.size+" retained.")
+                    if(retained.size>=rowCap) break
+                    if(i<batches.lastIndex && pause>0L) delay(pause) else yield()
+                }
+                if(importImages && imageDuplicates) photos=photos.distinctBy { it.hash }
+                logs=logs+("Finished: "+localResults.size+" local entries, "+photos.size+" imported images.")
                 finished=true
-            } catch(e:CancellationException) { logs=logs+"Stopped by user.";throw e }
-              catch(e:Exception) { logs=logs+(e.message?.take(180) ?: "Request failed.") }
-            finally { busy=false }
+            } catch(e:CancellationException){logs=logs+"Stopped by user.";throw e}
+              catch(e:Exception){logs=logs+"Local processing failed."}
+            finally {busy=false}
         }
     }
     val titles = listOf("Search builder","Search configuration","Device & image options","Live processing","Results & gallery","Final report")
+    val localConfigValid=inventory.isEmpty() || ((localPages.toIntOrNull() ?: 0) in 1..100 &&
+        (localLimit.toIntOrNull() ?: 0) in 1..10000 && (localDelay.toIntOrNull() ?: -1) in 0..5000)
     val available = estimatedPages(count ?: 0)
     val selectedPages=chosenPages(pageInput,count ?: 0)
     val recordEstimate=estimatedRecords(count ?: 0,selectedPages)
@@ -623,7 +693,24 @@ private fun GuidedExposure() {
                         }
                     }
                     Text("Query credits for aggregate counts: 0",color=Ok,fontWeight=FontWeight.Bold)
-                    Text("This is a planning estimate only. No device pages or individual IP addresses are downloaded.",color=Muted,fontSize=13.sp)
+                    Text("Shodan totals are planning estimates only.",color=Muted,fontSize=13.sp)
+                    HorizontalDivider(color=Tray)
+                    Text("Local inventory processing",fontWeight=FontWeight.Bold,fontSize=18.sp)
+                    Text("Import an existing authorized inventory. One entry per line. Processing stays on this phone.",color=Muted,fontSize=13.sp)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(enabled=!busy,onClick={inventoryPicker.launch("text/plain")},modifier=Modifier.weight(1f)){Text("Import list")}
+                        OutlinedButton(enabled=!busy,onClick={inventoryDialog=true;inventoryPaste=""},modifier=Modifier.weight(1f)){Text("Paste list")}
+                    }
+                    Text(inventoryNote.ifBlank { "No local inventory imported." },color=Muted,fontSize=13.sp)
+                    if(inventory.isNotEmpty()) {
+                        Text(formatted(inventory.size)+" entries · "+estimatedPages(inventory.size)+" local pages",color=Teal,fontWeight=FontWeight.Bold)
+                        OutlinedButton(onClick={inventory=emptyList();localResults=emptyList();inventoryNote="Inventory cleared.";finished=false}){Text("Clear list")}
+                        RememberField("Local page limit (1–100)",localPages,emptyList(),false){localPages=it.filter { ch->ch.isDigit() }.take(3)}
+                        RememberField("Local result limit (1–10,000)",localLimit,emptyList(),false){localLimit=it.filter { ch->ch.isDigit() }.take(5)}
+                        RememberField("Delay between local pages (0–5000 ms)",localDelay,emptyList(),false){localDelay=it.filter { ch->ch.isDigit() }.take(4)}
+                        CheckLine("Remove duplicate local entries",dedupeRows){dedupeRows=it}
+                        if(!localConfigValid) Text("Enter valid local limits before continuing.",color=Danger,fontSize=12.sp)
+                    }
                 }
                 3 -> Panel {
                     StepHeading(3,"Device & image options")
@@ -632,22 +719,30 @@ private fun GuidedExposure() {
                     if(importImages) {
                         CheckLine("Remove identical images",imageDuplicates){imageDuplicates=it}
                         CheckLine("Flag blank, flat or very dark images",detect){detect=it}
+                        OutlinedButton(onClick={picker.launch("image/*")},modifier=Modifier.fillMaxWidth()){Text("Import local images")}
+                        Text(formatted(photos.size)+" images loaded",color=Muted,fontSize=13.sp)
+                        if(photoNote.isNotBlank()) Text(photoNote,color=Muted,fontSize=12.sp)
                     }
                     Text("Image flags are estimates. Review before deleting.",color=Muted,fontSize=12.sp)
                 }
                 4 -> Panel {
                     StepHeading(4,"Live processing")
                     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Stat("Matching records",(reportCount ?: count ?: 0).toString(),Modifier.weight(1f))
-                        Stat("Estimated pages",available.toString(),Modifier.weight(1f))
+                        Stat("Local entries read",formatted(processedRows),Modifier.weight(1f))
+                        Stat("Local pages",processedPages.toString()+"/"+plannedPages,Modifier.weight(1f))
                     }
-                    if(busy) LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=Teal,trackColor=Tray)
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Stat("Retained",formatted(localResults.size),Modifier.weight(1f))
+                        Stat("Duplicates",formatted(duplicateRows),Modifier.weight(1f))
+                    }
+                    LinearProgressIndicator(progress={if(finished) 1f else if(plannedRows>0) processedRows.toFloat()/plannedRows else 0f},modifier=Modifier.fillMaxWidth(),color=Teal,trackColor=Tray)
+                    Text("Local inventory and imported images only. Shodan count is shown separately in the report.",color=Muted,fontSize=12.sp)
                     Text("System logs",fontWeight=FontWeight.Bold)
                     Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
                         Text(logs.joinToString("\n").ifBlank { "Ready. Press Start." },Modifier.padding(12.dp),color=Ink,fontSize=13.sp)
                     }
                     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Button(enabled=!busy,onClick={start()},modifier=Modifier.weight(1f)){Text("Start")}
+                        Button(enabled=!busy&&localConfigValid,onClick={start()},modifier=Modifier.weight(1f)){Text("Start")}
                         OutlinedButton(enabled=busy,onClick={job?.cancel();client.cancel()},modifier=Modifier.weight(1f)){Text("Abort")}
                     }
                 }
@@ -657,7 +752,11 @@ private fun GuidedExposure() {
                         Text("Matching service records: "+(reportCount ?: count ?: 0),fontSize=20.sp,fontWeight=FontWeight.Bold,color=Teal)
                         Text("Estimated pages: "+available,color=Muted)
                         Text("Selected estimate: "+formatted(selectedPages)+" pages · "+formatted(recordEstimate)+" records",color=Teal)
-                        Text("Aggregate results only. Individual device addresses are not collected.",color=Muted,fontSize=12.sp)
+                        Text("Shodan totals are aggregate counts. Local inventory results are shown below.",color=Muted,fontSize=12.sp)
+                        HorizontalDivider(color=Tray)
+                        Text("Local inventory results: "+formatted(localResults.size),fontWeight=FontWeight.Bold)
+                        localResults.take(100).forEach { Text(it,color=Ink,fontSize=13.sp) }
+                        if(localResults.size>100) Text("Showing first 100. Full local results in JSON export.",color=Muted,fontSize=12.sp)
                     }
                     if(importImages) Panel {
                         Text("Local snapshot gallery",fontSize=18.sp,fontWeight=FontWeight.Bold)
@@ -682,17 +781,18 @@ private fun GuidedExposure() {
                     Text(logs.lastOrNull().orEmpty(),color=Muted)
                     OutlinedButton(onClick={share(false)},modifier=Modifier.fillMaxWidth()){Text("Share CSV")}
                     OutlinedButton(onClick={share(true)},modifier=Modifier.fillMaxWidth()){Text("Share JSON")}
-                    Text("Reports contain aggregate counts only; imported photos are not included.",color=Muted,fontSize=12.sp)
+                    Text("Local entries examined: "+processedRows+" · retained: "+localResults.size+" · duplicates: "+duplicateRows+" · pages: "+processedPages,color=Teal)
+                    Text("JSON includes local inventory results. CSV contains the aggregate summary. Imported photos are not included.",color=Muted,fontSize=12.sp)
                 }
             }
         }
         Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if(step>1) OutlinedButton(enabled=!busy,onClick={step--},shape=RoundedCornerShape(14.dp),modifier=Modifier.height(56.dp)){Text("Back")}
-            Button(enabled=!busy && when(step){1->count!=null && tab=="New search";2->pageEntryValid;4->finished;else->true},
+            Button(enabled=!busy && when(step){1->count!=null && tab=="New search";2->pageEntryValid&&localConfigValid;4->finished;else->true},
                 onClick={
                     if(step==1) save()
                     if(step==3) finished=false
-                    if(step==6) {step=1;count=null;reportCount=null;lastChecked=0L;pageInput="5";status="";photos=emptyList();finished=false;tab="New search"}
+                    if(step==6) {step=1;count=null;reportCount=null;lastChecked=0L;pageInput="5";status="";photos=emptyList();inventory=emptyList();localResults=emptyList();inventoryNote="";processedRows=0;duplicateRows=0;processedPages=0;plannedPages=0;plannedRows=0;finished=false;tab="New search"}
                     else step++
                 },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
                 colors=ButtonDefaults.buttonColors(containerColor=Tangerine,contentColor=Color(0xFF2A1100))) {
@@ -700,6 +800,12 @@ private fun GuidedExposure() {
             }
         }
     }
+    if(inventoryDialog) AlertDialog(onDismissRequest={inventoryDialog=false},title={Text("Paste authorized inventory")},text={
+        OutlinedTextField(inventoryPaste,{inventoryPaste=it.take(500000)},label={Text("One local record per line")},minLines=5,maxLines=10)
+    },confirmButton={TextButton(onClick={
+        runCatching { acceptInventory(inventoryPaste) }.onFailure { inventoryNote=it.message ?: "Invalid inventory." }
+        inventoryDialog=false
+    }){Text("Import")}},dismissButton={TextButton(onClick={inventoryDialog=false}){Text("Cancel")}})
     if(diagnosticOpen) AlertDialog(onDismissRequest={diagnosticOpen=false},title={Text("Search diagnostic report")},text={
         Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
             Text("Copy this report and paste it into your chat. No API keys or raw response bodies are included.",fontSize=12.sp,color=Muted)
