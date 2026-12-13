@@ -3,7 +3,7 @@ name: Build signed APK
 on:
   workflow_dispatch:
   push:
-    branches: [ main ]
+    branches: [ guided-exposure-redesign ]
 
 permissions:
   contents: write
@@ -38,12 +38,13 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk out/ExposureCheck-1.2.apk
+          cp app/build/outputs/apk/release/app-release.apk out/ExposureCheck-2.0-preview.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.2
-          name: Exposure Check 1.2
-          files: out/ExposureCheck-1.2.apk
+          tag_name: v2.0-preview
+          name: Exposure Check 2.0 Preview
+          prerelease: true
+          files: out/ExposureCheck-2.0-preview.apk
           fail_on_unmatched_files: true
