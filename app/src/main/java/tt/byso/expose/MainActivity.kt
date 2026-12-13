@@ -77,15 +77,16 @@ private data class SearchSettings(val country:String="",val city:String="",val k
 }
 private fun plain(s: String) = s.length <= 120 && s.all { it.isLetterOrDigit() || it in " .,_-/" }
 private fun buildFilterQuery(s: SearchSettings): String {
-    require(s.country.isEmpty() || s.country in Locale.getISOCountries()) { "Invalid country." }
-    require(plain(s.city) && plain(s.keyword)) { "Use plain text in city and keyword fields." }
+    require(s.country.isEmpty() || s.country in Locale.getISOCountries()) { "Invalid country. Select a country again." }
+    require(plain(s.city.trim())) { "City contains unsupported characters. Clear or edit the city field." }
+    require(plain(s.keyword.trim())) { "Keyword contains unsupported characters. Check for pasted punctuation or invisible characters." }
     val q = mutableListOf<String>()
     if(s.country.isNotEmpty()) q.add("country:" + s.country)
     if(s.city.isNotBlank()) q.add("city:\"" + s.city.trim() + "\"")
     for((k,v0) in s.filters) {
         val v = v0.trim()
         if(v.isBlank()) continue
-        require(k in filterNames && plain(v)) { "Check " + k + "." }
+        require(k in filterNames && plain(v)) { (filterNames[k] ?: k) + " contains unsupported characters." }
         when(k) {
             "port" -> { require((v.toIntOrNull() ?: 0) in 1..65535) { "Invalid port." }; q.add("port:" + v.toInt()) }
             "transport" -> { require(v in listOf("tcp","udp")) { "Choose TCP or UDP." }; q.add("transport:" + v) }
@@ -225,7 +226,10 @@ private class GuidedClient {
         for(i in keys.indices) lines.add("API "+(i+1)+": "+if(configured(i)) "configured" else "not configured")
         lines.add("Previous displayed count: "+(previous?.toString() ?: "none"))
         lines.add("Previous check: "+dateLabel(previousTime))
-        lines.add("Query length: "+runCatching { buildFilterQuery(s).length }.getOrDefault(0))
+        val validation=runCatching { buildFilterQuery(s) }
+        lines.add("Query length: "+(validation.getOrNull()?.length ?: 0))
+        lines.add("Local validation: "+(validation.exceptionOrNull()?.message ?: "Passed"))
+        lines.add("City filter: "+if(s.city.isBlank()) "not applied" else "applied")
         lines.add("Selected filter names: "+(listOfNotNull("country".takeIf { s.country.isNotBlank() },"city".takeIf { s.city.isNotBlank() })+s.filters.keys).joinToString(", ").ifBlank { "none" })
         lines.add("Keyword present: "+s.keyword.isNotBlank())
         lines.add("\nPrevious count request:\n"+lastCountTrace)
@@ -292,17 +296,18 @@ private fun GuidedExposure() {
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val restored=remember { runCatching { JSONObject(prefs.getString("session","{}") ?: "{}") }.getOrDefault(JSONObject()) }
-    var step by remember { mutableIntStateOf(restored.optInt("step",1).coerceIn(1,3)) }
+    var step by remember { mutableIntStateOf(if(restored.has("cityEnabled")) restored.optInt("step",1).coerceIn(1,3) else 1) }
     var tab by remember { mutableStateOf("New search") }
-    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(restored.optJSONObject("search") ?: JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings())) }
+    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(restored.optJSONObject("search") ?: JSONObject(prefs.getString("last","{}") ?: "{}")).let { if(restored.optBoolean("cityEnabled",false)) it else it.copy(city="") } }.getOrDefault(SearchSettings())) }
+    var cityEnabled by remember { mutableStateOf(restored.optBoolean("cityEnabled",false)) }
     var history by remember { mutableStateOf(readSettings(prefs.getString("history","[]"))) }
     var favourites by remember { mutableStateOf(readSettings(prefs.getString("favourites","[]"))) }
     var selected by remember { mutableStateOf(settings.filters.keys.toSet()) }
     var rememberSearch by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
-    var count by remember { mutableStateOf<Int?>(if(restored.has("count")&&!restored.isNull("count")) restored.optInt("count") else null) }
-    var lastChecked by remember { mutableLongStateOf(restored.optLong("checked",0L)) }
+    var count by remember { mutableStateOf<Int?>(if(restored.has("cityEnabled")&&restored.has("count")&&!restored.isNull("count")) restored.optInt("count") else null) }
+    var lastChecked by remember { mutableLongStateOf(if(restored.has("cityEnabled")) restored.optLong("checked",0L) else 0L) }
     var account by remember { mutableIntStateOf(prefs.getInt("account",0).coerceIn(0,1)) }
     var apiStatuses by remember { mutableStateOf(List(2){ApiStatus(it,client.configured(it))}) }
     var creditsLoading by remember { mutableStateOf(true) }
@@ -359,15 +364,15 @@ private fun GuidedExposure() {
         prefs.edit().putString("counts",JSONArray(counts.map { it.json() }).toString()).apply()
     }
     fun persistPresets() { prefs.edit().putString("named",JSONArray(namedPresets.map { it.json() }).toString()).apply() }
-    LaunchedEffect(settings,step,count,pageInput,lastChecked,importImages,detect,imageDuplicates,account,rememberSearch) {
+    LaunchedEffect(settings,step,count,pageInput,lastChecked,importImages,detect,imageDuplicates,account,rememberSearch,cityEnabled) {
         val editor=prefs.edit().putInt("account",account)
         if(rememberSearch) editor.putString("session",JSONObject().put("search",settings.json()).put("step",if(count==null) 1 else step.coerceAtMost(3))
-            .put("count",count ?: JSONObject.NULL).put("pages",pageInput).put("checked",lastChecked)
+            .put("count",count ?: JSONObject.NULL).put("pages",pageInput).put("checked",lastChecked).put("cityEnabled",cityEnabled)
             .put("importImages",importImages).put("detect",detect).put("imageDuplicates",imageDuplicates).toString())
         else editor.remove("session")
         editor.apply()
     }
-    fun choose(s:SearchSettings) { invalidate(s); selected=s.filters.keys; tab="New search" }
+    fun choose(s:SearchSettings) { cityEnabled=s.city.isNotBlank(); invalidate(s); selected=s.filters.keys; tab="New search" }
     fun save() {
         if(rememberSearch) {
             val preset = settings
@@ -411,7 +416,8 @@ private fun GuidedExposure() {
     val selectedPages=chosenPages(pageInput,count ?: 0)
     val recordEstimate=estimatedRecords(count ?: 0,selectedPages)
     val pageEntryValid=if(available==0) true else pageInput.toIntOrNull()?.let { it in 1..available } == true
-    val filtersPreview = runCatching { buildFilterQuery(settings) }.getOrNull()
+    val validation=runCatching { buildFilterQuery(settings) }
+    val filtersPreview = validation.getOrNull()
     val query = filtersPreview?.takeIf { it.isNotBlank() }
     val scroll = rememberScrollState()
     LaunchedEffect(step) { scroll.scrollTo(0) }
@@ -508,8 +514,12 @@ private fun GuidedExposure() {
                                     if(aa!=null&&bb!=null&&compareA!=compareB) Text("A: "+formatted(aa.total)+" · B: "+formatted(bb.total)+" · Difference: "+formatted(bb.total-aa.total),color=Teal,fontWeight=FontWeight.Bold)
                                 }
                             }
-                            CountryPicker(settings.country,busy) { invalidate(settings.copy(country=it,city="")) }
-                            RememberField("City (optional)",settings.city,history.map { it.city },busy) { invalidate(settings.copy(city=it)) }
+                            CountryPicker(settings.country,busy) { cityEnabled=false; invalidate(settings.copy(country=it,city="")) }
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                Checkbox(checked=cityEnabled,onCheckedChange={ enabled -> cityEnabled=enabled; if(!enabled) invalidate(settings.copy(city="")) },enabled=!busy)
+                                Text("Include city filter",fontSize=14.sp)
+                            }
+                            if(cityEnabled) RememberField("City (optional)",settings.city,history.map { it.city },busy) { invalidate(settings.copy(city=it)) }
                             Text("Tap to add filters",fontWeight=FontWeight.Bold)
                             filterNames.entries.chunked(2).forEach { group ->
                                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -540,12 +550,12 @@ private fun GuidedExposure() {
                             Text("Generated URL",fontWeight=FontWeight.Bold)
                             val url = query?.let { HttpUrl.Builder().scheme("https").host("www.shodan.io").addPathSegment("search").addQueryParameter("query",it).build().toString() }
                             Surface(shape=RoundedCornerShape(12.dp),color=Tray) {
-                                Text(url ?: filtersPreview?.let { if(it.isBlank()) "No optional filters selected." else it } ?: "Check the filter values.",Modifier.padding(12.dp),fontSize=12.sp,color=Ink)
+                                Text(url ?: filtersPreview?.let { if(it.isBlank()) "No optional filters selected." else it } ?: (validation.exceptionOrNull()?.message ?: "Check the filter values."),Modifier.padding(12.dp),fontSize=12.sp,color=if(validation.isFailure) Danger else Ink)
                             }
-                            if(url==null) Text("Select a filter or enter a keyword to generate the URL.",color=Muted,fontSize=12.sp)
+                            if(url==null && validation.isSuccess) Text("Select a filter or enter a keyword to generate the URL.",color=Muted,fontSize=12.sp)
                             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(enabled=url!=null&&!busy,onClick={url?.let { clipboard.setText(AnnotatedString(it)) }},modifier=Modifier.weight(1f)) { Text("Copy URL") }
-                                OutlinedButton(enabled=!busy,onClick={invalidate(SearchSettings());selected=emptySet()},modifier=Modifier.weight(1f)) { Text("Reset") }
+                                OutlinedButton(enabled=!busy,onClick={invalidate(SearchSettings());selected=emptySet();cityEnabled=false},modifier=Modifier.weight(1f)) { Text("Reset") }
                             }
                             OutlinedButton(enabled=query!=null&&!busy,onClick={
                                 val s=settings; busy=true;count=null;status="Checking syntax and count…"
