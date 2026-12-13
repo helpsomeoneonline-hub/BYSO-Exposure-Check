@@ -1,384 +1,579 @@
 package tt.byso.expose
 
 import android.os.Bundle
+import android.content.Intent
+import android.content.Context
+import android.net.Uri
+import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.viewmodel.compose.viewModel
-import java.text.SimpleDateFormat
-import java.util.Date
+import kotlinx.coroutines.*
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Call
+import org.json.JSONObject
+import org.json.JSONArray
+import java.security.MessageDigest
 import java.util.Locale
-import tt.byso.expose.ui.*
+import java.util.concurrent.TimeUnit
+import tt.byso.expose.ui.Bg
+import tt.byso.expose.ui.Tray
+import tt.byso.expose.ui.Teal
+import tt.byso.expose.ui.Tangerine
+import tt.byso.expose.ui.Ink
+import tt.byso.expose.ui.Muted
+import tt.byso.expose.ui.Ok
+import tt.byso.expose.ui.Danger
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { Screen() }
-    }
-}
-
-@Composable
-fun Screen(vm: MainViewModel = viewModel()) {
-    val s by vm.state.collectAsState()
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Bg)
-            .verticalScroll(rememberScrollState())
-            .padding(18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
-    ) {
-        Header()
-
-        TabBar(s.tab, vm::setTab)
-
-        if (s.tab == Tab.HISTORY) {
-            HistoryList(s.history, vm::clearHistory)
-            return@Column
-        }
-
-        if (!vm.hasKey) {
-            Card(containerColor = Color(0xFFFFF4E5)) {
-                Text(
-                    "No Shodan API key is built in. Add SHODAN_KEY_1 (and optionally SHODAN_KEY_2) and rebuild.",
-                    color = Ink, fontSize = 14.sp, modifier = Modifier.padding(14.dp)
-                )
-            }
-        }
-
-        SearchBuilderCard()
-
-        // Existing IP check
-        Card {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                StepTitle(1, "Which device")
-                OutlinedTextField(
-                    value = s.ip,
-                    onValueChange = vm::setIp,
-                    label = { Text("Public IP address") },
-                    placeholder = { Text("e.g. 203.0.113.14") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Teal, focusedLabelColor = Teal, cursorColor = Teal
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                SoftButton(
-                    text = if (s.busy) "Working…" else "Detect my IP",
-                    filled = false,
-                    enabled = !s.busy,
-                    onClick = vm::detectMyIp
-                )
-                Text(
-                    "Your camera shares your internet connection's public IP, so this checks what the outside world can see on it.",
-                    color = Muted, fontSize = 12.sp
-                )
-            }
-        }
-
-        SoftButton(
-            text = if (s.busy) "Checking…" else "Check exposure",
-            filled = true,
-            enabled = !s.busy,
-            onClick = vm::check
-        )
-
-        if (s.note.isNotEmpty()) {
-            Text(s.note, color = Muted, fontSize = 13.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center)
-        }
-
-        when (val o = s.outcome) {
-            is LookupOutcome.NotIndexed -> ResultCard(
-                title = "No indexed results",
-                tint = Tangerine,
-                body = "Shodan has no record of this IP. This does not confirm security."
-            )
-            is LookupOutcome.Error -> ResultCard(
-                title = "Couldn't check",
-                tint = Danger,
-                body = o.message
-            )
-            is LookupOutcome.Found -> FoundCard(o.result)
-            null -> {}
-        }
-
-        LiveCheckCard(s, vm)
-
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "Only check devices and networks you own or are allowed to test.",
-            color = Muted, fontSize = 11.sp, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center
-        )
-    }
-}
-
-@Composable
-private fun Header() {
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = Teal,
-        shadowElevation = 10.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(18.dp)) {
-            Text("Exposure Check", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-            Text("Is your camera open to the internet?", color = Color(0xFFCFEFF1), fontSize = 14.sp)
+        setContent {
+            MaterialTheme(colorScheme = lightColorScheme(primary = Teal, secondary = Tangerine,
+                background = Bg, surface = Color.White, onSurface = Ink)) { GuidedExposure() }
         }
     }
 }
 
-@Composable
-private fun LiveCheckCard(s: UiState, vm: MainViewModel) {
-    Card {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Live check", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Text(
-                "Checks a port on your own connection right now. Your camera's video port is usually 554.",
-                color = Muted, fontSize = 12.sp
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(
-                    value = s.livePort,
-                    onValueChange = vm::setLivePort,
-                    label = { Text("Port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = Teal, focusedLabelColor = Teal, cursorColor = Teal
-                    ),
-                    modifier = Modifier.width(120.dp)
-                )
-                Spacer(Modifier.width(12.dp))
-                Button(
-                    onClick = vm::liveCheck,
-                    enabled = !s.liveBusy,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = Teal, contentColor = Color.White),
-                    modifier = Modifier.height(50.dp).weight(1f)
-                ) { Text(if (s.liveBusy) "Checking…" else "Live check", fontWeight = FontWeight.Bold) }
-            }
-            when (val r = s.liveResult) {
-                is LiveProbe.Result.Open -> LivePill("Port ${r.port} is OPEN on ${r.ip}", Danger)
-                is LiveProbe.Result.Closed -> LivePill("Port ${r.port} is closed on ${r.ip}", Ok)
-                is LiveProbe.Result.Failed -> LivePill(r.message, Muted)
-                null -> {}
-            }
+private val filterNames = linkedMapOf("port" to "Port", "product" to "Product", "org" to "Organization",
+    "isp" to "ISP", "hostname" to "Hostname", "os" to "OS", "transport" to "Protocol",
+    "region" to "Region", "before" to "Before", "after" to "After", "version" to "Version")
+private val countryCodes = listOf("" to "All countries") + Locale.getISOCountries().map {
+    it to Locale("", it).getDisplayCountry(Locale.ENGLISH)
+}.sortedBy { it.second }
+
+private data class SearchSettings(val ip: String = "", val country: String = "", val city: String = "",
+    val keyword: String = "", val filters: Map<String,String> = emptyMap()) {
+    fun json(): JSONObject = JSONObject().put("ip",ip).put("country",country).put("city",city)
+        .put("keyword",keyword).put("filters",JSONObject(filters))
+    companion object {
+        fun parse(o: JSONObject): SearchSettings {
+            val f = o.optJSONObject("filters") ?: JSONObject()
+            return SearchSettings(o.optString("ip"),o.optString("country"),o.optString("city"),
+                o.optString("keyword"),f.keys().asSequence().filter { it in filterNames }
+                    .associateWith { f.optString(it) })
         }
     }
 }
 
-@Composable
-private fun LivePill(text: String, tint: Color) {
-    Surface(shape = RoundedCornerShape(10.dp), color = tint) {
-        Text(
-            text, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
-        )
-    }
+private fun validPublicIp(s: String): Boolean {
+    if (!s.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))) return false
+    val a = s.split('.').map { it.toInt() }
+    return a.all { it in 0..255 } && a[0] in 1..223 && a[0] !in listOf(10,127) &&
+        !(a[0] == 169 && a[1] == 254) && !(a[0] == 172 && a[1] in 16..31) &&
+        !(a[0] == 192 && a[1] == 168) && !(a[0] == 100 && a[1] in 64..127)
 }
-
-@Composable
-private fun TabBar(tab: Tab, onTab: (Tab) -> Unit) {
-    Surface(shape = RoundedCornerShape(14.dp), color = Tray, modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.padding(4.dp)) {
-            TabChip("Check", tab == Tab.CHECK, Modifier.weight(1f)) { onTab(Tab.CHECK) }
-            TabChip("History", tab == Tab.HISTORY, Modifier.weight(1f)) { onTab(Tab.HISTORY) }
+private fun plain(s: String) = s.length <= 120 && s.all { it.isLetterOrDigit() || it in " .,_-/" }
+private fun buildScopedQuery(s: SearchSettings): String {
+    require(validPublicIp(s.ip)) { "Enter your current public IPv4 address." }
+    require(s.country.isEmpty() || s.country in Locale.getISOCountries()) { "Invalid country." }
+    require(plain(s.city) && plain(s.keyword)) { "Use plain text in city and keyword fields." }
+    val q = mutableListOf("net:" + s.ip + "/32")
+    if(s.country.isNotEmpty()) q.add("country:" + s.country)
+    if(s.city.isNotBlank()) q.add("city:\"" + s.city.trim() + "\"")
+    for((k,v0) in s.filters) {
+        val v = v0.trim()
+        if(v.isBlank()) continue
+        require(k in filterNames && plain(v)) { "Check " + k + "." }
+        when(k) {
+            "port" -> { require((v.toIntOrNull() ?: 0) in 1..65535) { "Invalid port." }; q.add("port:" + v.toInt()) }
+            "transport" -> { require(v in listOf("tcp","udp")) { "Choose TCP or UDP." }; q.add("transport:" + v) }
+            "before","after" -> { require(v.matches(Regex("\\d{2}/\\d{2}/\\d{4}"))) { "Use DD/MM/YYYY." }; q.add(k + ":" + v) }
+            else -> q.add(k + ":\"" + v + "\"")
         }
     }
+    if(s.keyword.isNotBlank()) q.add("\"" + s.keyword.trim() + "\"")
+    return q.joinToString(" ")
 }
 
-@Composable
-private fun TabChip(label: String, active: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(11.dp),
-        color = if (active) Teal else Color.Transparent,
-        shadowElevation = if (active) 4.dp else 0.dp,
-        modifier = modifier
-            .padding(2.dp)
-            .height(40.dp)
-            .clickable(onClick = onClick)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Text(label, color = if (active) Color.White else Muted, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-        }
-    }
-}
-
-@Composable
-private fun HistoryList(entries: List<HistoryEntry>, onClear: () -> Unit) {
-    val fmt = remember { SimpleDateFormat("d MMM yyyy, h:mm a", Locale.getDefault()) }
-    if (entries.isEmpty()) {
-        Card {
-            Text(
-                "No checks yet. Run a check and it'll be saved here.",
-                color = Muted, fontSize = 14.sp, modifier = Modifier.padding(16.dp)
-            )
-        }
-        return
-    }
-    entries.forEach { e ->
-        Card {
-            Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(e.ip, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-                    Text(fmt.format(Date(e.time)), color = Muted, fontSize = 12.sp)
+private class GuidedClient {
+    private val keys = listOf(BuildConfig.SHODAN_KEY_1, BuildConfig.SHODAN_KEY_2).filter { it.isNotBlank() }
+    private val http = OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS)
+        .readTimeout(20,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build()
+    @Volatile private var active: Call? = null
+    fun cancel() { active?.cancel() }
+    private fun get(path: String, params: Map<String,String>): JSONObject {
+        require(keys.isNotEmpty()) { "No Shodan key configured in this build." }
+        var last = "Shodan request failed."
+        for(key in keys) {
+            val b = HttpUrl.Builder().scheme("https").host("api.shodan.io").addPathSegments(path)
+                .addQueryParameter("key",key)
+            params.forEach { (k,v) -> b.addQueryParameter(k,v) }
+            val call = http.newCall(Request.Builder().url(b.build()).build())
+            active = call
+            try {
+                call.execute().use { r ->
+                    if(r.isSuccessful) return JSONObject(r.body?.string().orEmpty())
+                    last = "Shodan HTTP " + r.code + ". Check your key, plan or filters."
+                    if(r.code !in listOf(401,403,429)) throw IllegalStateException(last)
                 }
-                val (label, tint) = when {
-                    e.cameraOpen -> "Possible exposure" to Danger
-                    e.notIndexed -> "Not indexed" to Tangerine
-                    else -> "${e.serviceCount} open" to Tangerine
+            } finally { active = null }
+        }
+        error(last)
+    }
+    private fun verify(s: SearchSettings) {
+        require(validPublicIp(s.ip) && ShodanClient(keys).myIp() == s.ip) {
+            "The address must match your current public connection. No request was made to search other hosts."
+        }
+    }
+    fun count(s: SearchSettings): Int {
+        val q = buildScopedQuery(s)
+        verify(s)
+        return get("shodan/host/count",mapOf("query" to q)).getInt("total").coerceAtLeast(0)
+    }
+    fun page(s: SearchSettings, n: Int): List<IndexedService> {
+        val q = buildScopedQuery(s)
+        verify(s)
+        val a = get("shodan/host/search",mapOf("query" to q,"page" to n.toString())).optJSONArray("matches") ?: JSONArray()
+        return (0 until a.length()).mapNotNull { i ->
+            val m = a.optJSONObject(i) ?: return@mapNotNull null
+            if(m.optString("ip_str") != s.ip) return@mapNotNull null
+            IndexedService(s.ip,m.optInt("port"),m.optString("transport"),m.optString("product"),
+                m.optString("version"),m.optString("timestamp"))
+        }
+    }
+}
+private data class IndexedService(val ip:String,val port:Int,val transport:String,val product:String,
+    val version:String,val time:String) {
+    val id get() = ip + "|" + port + "|" + transport
+    fun json() = JSONObject().put("ip",ip).put("port",port).put("transport",transport)
+        .put("product",product).put("version",version).put("timestamp",time)
+}
+private data class LocalPhoto(val uri: Uri,val bitmap: Bitmap,val hash: String,val flagged: Boolean)
+private fun loadPhoto(context:Context,uri:Uri,detect:Boolean): LocalPhoto? = runCatching {
+    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while(true) {
+            val n = stream.read(buffer)
+            if(n < 0) break
+            total += n
+            require(total <= 20 * 1024 * 1024)
+            out.write(buffer,0,n)
+        }
+        out.toByteArray()
+    } ?: return null
+    val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes,0,bytes.size,options)
+    require(options.outWidth > 0 && options.outHeight > 0)
+    val decode = BitmapFactory.Options().apply {
+        inSampleSize = generateSequence(1) { it * 2 }.first {
+            options.outWidth / it <= 1000 && options.outHeight / it <= 1000
+        }
+    }
+    val bitmap = BitmapFactory.decodeByteArray(bytes,0,bytes.size,decode) ?: return null
+    val sample = Bitmap.createScaledBitmap(bitmap,64,64,true)
+    val pixels = IntArray(4096)
+    sample.getPixels(pixels,0,64,0,0,64,64)
+    val histogram = pixels.groupingBy { it and 0xFFFFFF }.eachCount()
+    val dark = pixels.count { ((it shr 16 and 255) + (it shr 8 and 255) + (it and 255)) / 3 < 20 }
+    val bad = detect && (dark > 4014 || histogram.size < 15 || (histogram.values.maxOrNull() ?: 0) > 1638)
+    val hash = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+    LocalPhoto(uri,bitmap,hash,bad)
+}.getOrNull()
+
+@Composable
+private fun GuidedExposure() {
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences("guided_exposure",Context.MODE_PRIVATE) }
+    val client = remember { GuidedClient() }
+    val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+    var step by remember { mutableIntStateOf(1) }
+    var tab by remember { mutableStateOf("New search") }
+    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings())) }
+    var history by remember { mutableStateOf(readSettings(prefs.getString("history","[]"))) }
+    var favourites by remember { mutableStateOf(readSettings(prefs.getString("favourites","[]"))) }
+    var selected by remember { mutableStateOf(settings.filters.keys.toSet()) }
+    var rememberSearch by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var count by remember { mutableStateOf<Int?>(null) }
+    var pages by remember { mutableIntStateOf(1) }
+    var limit by remember { mutableStateOf("100") }
+    var delayMs by remember { mutableStateOf("1500") }
+    var threshold by remember { mutableStateOf("85") }
+    var duplicates by remember { mutableStateOf(true) }
+    var stopRepeats by remember { mutableStateOf(true) }
+    var importImages by remember { mutableStateOf(true) }
+    var detect by remember { mutableStateOf(true) }
+    var imageDuplicates by remember { mutableStateOf(true) }
+    var job by remember { mutableStateOf<Job?>(null) }
+    var results by remember { mutableStateOf<List<IndexedService>>(emptyList()) }
+    var logs by remember { mutableStateOf<List<String>>(emptyList()) }
+    var completed by remember { mutableIntStateOf(0) }
+    var repeatHits by remember { mutableIntStateOf(0) }
+    var received by remember { mutableIntStateOf(0) }
+    var finished by remember { mutableStateOf(false) }
+    var photos by remember { mutableStateOf<List<LocalPhoto>>(emptyList()) }
+    var photoNote by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<LocalPhoto?>(null) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) { uris.take(20).mapNotNull { loadPhoto(context,it,detect) } }
+            photos = if(imageDuplicates) (photos + loaded).distinctBy { it.hash } else photos + loaded
+            photoNote = if(loaded.size < uris.size) "Some images could not be loaded or exceeded limits." else "Images imported."
+        }
+    }
+    fun persist() {
+        prefs.edit().putString("history",JSONArray(history.map { it.json() }).toString())
+            .putString("favourites",JSONArray(favourites.map { it.json() }).toString()).apply()
+    }
+    fun invalidate(new:SearchSettings) { settings = new; count = null; status = "" }
+    fun choose(s:SearchSettings) { invalidate(s); selected = s.filters.keys; tab = "New search" }
+    fun save() {
+        if(rememberSearch) {
+            history = (listOf(settings) + history.filterNot { it == settings }).take(50)
+            prefs.edit().putString("last",settings.json().toString()).apply()
+            persist()
+        }
+    }
+    fun share(json:Boolean) {
+        val payload = if(json) JSONObject().put("query",runCatching { buildScopedQuery(settings) }.getOrDefault(""))
+            .put("pages",completed).put("repeatHits",repeatHits).put("received",received)
+            .put("results",JSONArray(results.map { it.json() })).toString(2)
+        else "ip,port,transport,product,version,timestamp\n" + results.joinToString("\n") { r ->
+            listOf(r.ip,r.port.toString(),r.transport,r.product,r.version,r.time).joinToString(",") { v ->
+                val safe = if(v.firstOrNull() in listOf('=','+','-','@','\t','\r')) "'" + v else v
+                "\"" + safe.replace("\"","\"\"") + "\""
+            }
+        }
+        context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"; putExtra(Intent.EXTRA_TEXT,payload)
+        },"Export report"))
+    }
+    fun start() {
+        if(busy) return
+        busy = true; finished = false; completed = 0; repeatHits = 0; received = 0
+        results = emptyList(); logs = listOf("Starting own-connection indexed check.")
+        val snapshot = settings
+        val maxRows = (limit.toIntOrNull() ?: 100).coerceIn(1,1000)
+        val wait = (delayMs.toLongOrNull() ?: 1500).coerceIn(1000,30000)
+        val stopAt = (threshold.toIntOrNull() ?: 85).coerceIn(1,100)
+        job = scope.launch {
+            val seen = mutableSetOf<String>()
+            try {
+                for(p in 1..pages) {
+                    ensureActive()
+                    logs = logs + ("Requesting page " + p)
+                    val rows = withContext(Dispatchers.IO) { client.page(snapshot,p) }
+                    ensureActive()
+                    completed = p
+                    var repeats = 0
+                    for(row in rows) {
+                        received++
+                        val fresh = seen.add(row.id)
+                        if(!fresh) { repeatHits++; repeats++ }
+                        if((fresh || !duplicates) && results.size < maxRows) results = results + row
+                    }
+                    logs = logs + ("Page " + p + ": " + rows.size + " records, " + repeats + " repeats.")
+                    if(rows.isEmpty() || results.size >= maxRows) break
+                    if(stopRepeats && repeats * 100.0 / rows.size >= stopAt) {
+                        logs = logs + "Repeat threshold reached."; break
+                    }
+                    if(p < pages) delay(wait)
                 }
-                Surface(shape = RoundedCornerShape(8.dp), color = tint) {
-                    Text(
-                        label, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                    )
+                logs = logs + "Processing complete."
+            } catch(e: CancellationException) { logs = logs + "Stopped by user."; throw e }
+              catch(e: Exception) { logs = logs + (e.message?.take(180) ?: "Request failed.") }
+            finally { busy = false; finished = true }
+        }
+    }
+    val titles = listOf("Search builder","Search configuration","Device & image options","Live processing","Results & gallery","Final report")
+    val available = count?.let { (it.toLong() + 99L).div(100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() } ?: 0
+    val maxPages = available.coerceIn(1,10)
+    val query = runCatching { buildScopedQuery(settings) }.getOrNull()
+    val scroll = rememberScrollState()
+    LaunchedEffect(step) { scroll.scrollTo(0) }
+    Column(Modifier.fillMaxSize().background(Bg).padding(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+        Surface(shape=RoundedCornerShape(22.dp),color=Teal,shadowElevation=10.dp,modifier=Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(18.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                Text("Exposure Check",color=Color.White,fontSize=26.sp,fontWeight=FontWeight.Bold)
+                Text("Step " + step + " of 6  ·  " + titles[step-1],color=Color(0xFFCFEFF1),fontSize=14.sp)
+                Row(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
+                    (1..6).forEach { n -> Box(Modifier.weight(1f).height(4.dp).background(
+                        if(n<=step) Tangerine else Color.White.copy(alpha=.3f),RoundedCornerShape(4.dp))) }
                 }
             }
         }
-    }
-    Spacer(Modifier.height(4.dp))
-    OutlinedButton(
-        onClick = onClear,
-        shape = RoundedCornerShape(14.dp),
-        border = BorderStroke(1.dp, Danger),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = Danger),
-        modifier = Modifier.fillMaxWidth().height(48.dp)
-    ) { Text("Clear history", fontWeight = FontWeight.Bold) }
-}
-
-@Composable
-private fun FoundCard(r: ExposureResult) {
-    val cameraOpen = r.services.any { it.isCameraPort }
-    ResultCard(
-        title = if (cameraOpen) "Your camera may be exposed" else "This IP is visible",
-        tint = if (cameraOpen) Danger else Tangerine,
-        body = buildString {
-            if (r.org.isNotBlank()) append("Network: ${r.org}\n")
-            if (r.city.isNotBlank() || r.country.isNotBlank()) append("Location: ${listOf(r.city, r.country).filter { it.isNotBlank() }.joinToString(", ")}\n")
-            append("Open to the public: ${r.services.size} service(s)")
-        }
-    ) {
-        Spacer(Modifier.height(10.dp))
-        r.services.forEach { svc ->
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = if (svc.isCameraPort) Danger else Tray
-                ) {
-                    Text(
-                        "${svc.transport}/${svc.port}",
-                        color = if (svc.isCameraPort) Color.White else TealDeep,
-                        fontSize = 13.sp, fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+        Column(Modifier.weight(1f).verticalScroll(scroll),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+            when(step) {
+                1 -> {
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                        listOf("New search","History","Favourites").forEach { t ->
+                            FilterChip(selected=tab==t,onClick={tab=t},label={Text(t,fontSize=12.sp)},
+                                colors=FilterChipDefaults.filterChipColors(selectedContainerColor=Teal,selectedLabelColor=Color.White),
+                                modifier=Modifier.weight(1f))
+                        }
+                    }
+                    if(tab!="New search") {
+                        val items=if(tab=="History") history else favourites
+                        Panel {
+                            Text(tab,fontSize=20.sp,fontWeight=FontWeight.Bold)
+                            if(items.isEmpty()) Text("Nothing saved yet.",color=Muted)
+                            items.forEach { s ->
+                                Text(s.ip + "  " + s.country + "  " + s.filters.values.joinToString(" "),color=Ink)
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                    OutlinedButton(onClick={choose(s)}) { Text("Use") }
+                                    OutlinedButton(onClick={favourites=if(s in favourites) favourites-s else favourites+s;persist()}) { Text(if(s in favourites) "Unstar" else "Star") }
+                                    OutlinedButton(onClick={if(tab=="History") history=history-s else favourites=favourites-s;persist()}) { Text("Delete") }
+                                }
+                                HorizontalDivider(color=Tray)
+                            }
+                        }
+                    } else {
+                        Panel {
+                            StepHeading(1,"Build your search")
+                            Text("Enter the public IPv4 of your own current connection. Scope is verified before every Shodan request.",color=Muted,fontSize=12.sp)
+                            RememberField("Public IPv4",settings.ip,history.map { it.ip },busy) { invalidate(settings.copy(ip=it)) }
+                            CountryPicker(settings.country,busy) { invalidate(settings.copy(country=it,city="")) }
+                            RememberField("City (optional)",settings.city,history.map { it.city },busy) { invalidate(settings.copy(city=it)) }
+                            Text("Tap to add filters",fontWeight=FontWeight.Bold)
+                            filterNames.entries.chunked(2).forEach { group ->
+                                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    group.forEach { (k,n) ->
+                                        FilterChip(selected=k in selected,enabled=!busy,onClick={
+                                            if(k in selected) { selected=selected-k;invalidate(settings.copy(filters=settings.filters-k)) }
+                                            else selected=selected+k
+                                        },label={Text(n,fontSize=13.sp)},modifier=Modifier.weight(1f),
+                                            colors=FilterChipDefaults.filterChipColors(selectedContainerColor=Teal,selectedLabelColor=Color.White))
+                                    }
+                                    if(group.size==1) Spacer(Modifier.weight(1f))
+                                }
+                            }
+                            selected.forEach { k ->
+                                if(k=="transport") {
+                                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                        listOf("tcp","udp").forEach { v ->
+                                            FilterChip(selected=settings.filters[k]==v,enabled=!busy,onClick={invalidate(settings.copy(filters=settings.filters+(k to v)))},label={Text(v.uppercase())})
+                                        }
+                                    }
+                                } else RememberField(filterNames[k] ?: k,settings.filters[k].orEmpty(),history.map { it.filters[k].orEmpty() },busy) {
+                                    invalidate(settings.copy(filters=settings.filters+(k to it)))
+                                }
+                            }
+                            RememberField("Keyword / phrase",settings.keyword,history.map { it.keyword },busy) { invalidate(settings.copy(keyword=it)) }
+                        }
+                        Panel {
+                            Text("Generated URL",fontWeight=FontWeight.Bold)
+                            val url = query?.let { HttpUrl.Builder().scheme("https").host("www.shodan.io").addPathSegment("search").addQueryParameter("query",it).build().toString() }
+                            Surface(shape=RoundedCornerShape(12.dp),color=Tray) {
+                                Text(url ?: "Complete the required fields.",Modifier.padding(12.dp),fontSize=12.sp,color=Ink)
+                            }
+                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(enabled=url!=null&&!busy,onClick={url?.let { clipboard.setText(AnnotatedString(it)) }},modifier=Modifier.weight(1f)) { Text("Copy URL") }
+                                OutlinedButton(enabled=!busy,onClick={invalidate(SearchSettings());selected=emptySet()},modifier=Modifier.weight(1f)) { Text("Reset") }
+                            }
+                            OutlinedButton(enabled=query!=null&&!busy,onClick={
+                                val s=settings; busy=true;count=null;status="Checking syntax and count…"
+                                scope.launch {
+                                    try { val n=withContext(Dispatchers.IO){client.count(s)};count=n;pages=1;status="Query accepted by Shodan." }
+                                    catch(e:Exception){status=e.message ?: "Could not count results."}
+                                    finally {busy=false}
+                                }
+                            },modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp)) { Text(if(busy) "Checking…" else "Validate & count results") }
+                            count?.let { Text(it.toString()+" matching records · "+available+" pages · count uses 0 query credits",color=Ok,fontWeight=FontWeight.Bold) }
+                            if(status.isNotBlank()) Text(status,color=Muted,fontSize=13.sp)
+                            CheckLine("Remember search configuration",rememberSearch){rememberSearch=it}
+                            OutlinedButton(enabled=query!=null&&!busy,onClick={favourites=(listOf(settings)+favourites.filterNot { it==settings }).take(50);persist()}) { Text("Save favourite") }
+                        }
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    (if (svc.product.isNotBlank()) svc.product else "service") +
-                        if (svc.isCameraPort) "  · camera/video" else "",
-                    color = Ink, fontSize = 13.sp
-                )
+                2 -> Panel {
+                    StepHeading(2,"Search configuration")
+                    Text((count ?: 0).toString()+" matching records · "+available+" estimated pages",color=Teal,fontWeight=FontWeight.Bold)
+                    Text("Number of pages to retrieve (maximum "+maxPages+" in this build)",color=Muted)
+                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
+                        OutlinedButton(onClick={pages=(pages-1).coerceAtLeast(1)}){Text("−")}
+                        Text(pages.toString(),fontSize=28.sp,fontWeight=FontWeight.Bold,color=Teal,modifier=Modifier.weight(1f))
+                        OutlinedButton(onClick={pages=(pages+1).coerceAtMost(maxPages)}){Text("+")}
+                    }
+                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                        listOf(1,3,5,maxPages).distinct().filter { it<=maxPages }.forEach { p ->
+                            FilterChip(selected=pages==p,onClick={pages=p},label={Text(p.toString())})
+                        }
+                    }
+                    Text("Estimated upper credit cost: "+pages+" query credits",color=Muted)
+                    RememberField("Result limit (1–1000)",limit,emptyList(),false){limit=it}
+                    RememberField("Request delay (1000–30000 ms)",delayMs,emptyList(),false){delayMs=it}
+                    CheckLine("Remove duplicate services",duplicates){duplicates=it}
+                    CheckLine("Stop at repeat threshold",stopRepeats){stopRepeats=it}
+                    if(stopRepeats) RememberField("Repeat threshold (%)",threshold,emptyList(),false){threshold=it}
+                }
+                3 -> Panel {
+                    StepHeading(3,"Device & image options")
+                    Text("Indexed metadata only. Import snapshots you already have permission to view. This app does not log into discovered devices.",color=Muted,fontSize=14.sp)
+                    CheckLine("Enable local snapshot gallery",importImages){importImages=it}
+                    if(importImages) {
+                        CheckLine("Remove identical images",imageDuplicates){imageDuplicates=it}
+                        CheckLine("Flag blank, flat or very dark images",detect){detect=it}
+                    }
+                    Text("Image flags are estimates. Review before deleting.",color=Muted,fontSize=12.sp)
+                }
+                4 -> Panel {
+                    StepHeading(4,"Live processing")
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Stat("Pages",completed.toString()+"/"+pages,Modifier.weight(1f))
+                        Stat("Unique services",results.distinctBy { it.id }.size.toString(),Modifier.weight(1f))
+                    }
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Stat("Repeat hits",repeatHits.toString(),Modifier.weight(1f))
+                        Stat("Records",received.toString(),Modifier.weight(1f))
+                    }
+                    LinearProgressIndicator(progress={completed.toFloat()/pages},modifier=Modifier.fillMaxWidth(),color=Teal,trackColor=Tray)
+                    Text("System logs",fontWeight=FontWeight.Bold)
+                    Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
+                        Text(logs.joinToString("\n").ifBlank { "Ready. Press Start." },Modifier.padding(12.dp),color=Ink,fontSize=13.sp)
+                    }
+                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                        Button(enabled=!busy,onClick={start()},modifier=Modifier.weight(1f)){Text("Start")}
+                        OutlinedButton(enabled=busy,onClick={job?.cancel();client.cancel()},modifier=Modifier.weight(1f)){Text("Abort")}
+                    }
+                }
+                5 -> {
+                    Panel {
+                        StepHeading(5,"Indexed results")
+                        Text("Records describe Shodan's index, not a guarantee of current reachability.",color=Muted,fontSize=12.sp)
+                        if(results.isEmpty()) Text("No results retained.",color=Muted)
+                        results.forEach { r ->
+                            Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
+                                Column(Modifier.padding(12.dp)) {
+                                    Text(r.ip+" · "+r.transport+"/"+r.port,fontWeight=FontWeight.Bold)
+                                    Text(listOf(r.product,r.version,r.time).filter { it.isNotBlank() }.joinToString(" · "),color=Muted,fontSize=12.sp)
+                                }
+                            }
+                        }
+                    }
+                    if(importImages) Panel {
+                        Text("Local snapshot gallery",fontSize=18.sp,fontWeight=FontWeight.Bold)
+                        OutlinedButton(onClick={picker.launch("image/*")},modifier=Modifier.fillMaxWidth()){Text("Import images")}
+                        if(photoNote.isNotBlank()) Text(photoNote,color=Muted,fontSize=12.sp)
+                        photos.forEach { p ->
+                            Image(p.bitmap.asImageBitmap(),contentDescription="Imported image",modifier=Modifier.fillMaxWidth().height(150.dp))
+                            Text(if(p.flagged) "Flagged — review" else "Image retained",color=if(p.flagged) Danger else Ok)
+                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(onClick={preview=p;zoom=1f}){Text("Preview")}
+                                OutlinedButton(onClick={photos=photos.filterNot { it===p }}){Text("Remove")}
+                            }
+                        }
+                        if(photos.any { it.flagged }) OutlinedButton(onClick={photos=photos.filterNot { it.flagged }}) { Text("Remove all flagged") }
+                        Text("Removing an image clears it from this session, not your original file.",color=Muted,fontSize=12.sp)
+                    }
+                }
+                6 -> Panel {
+                    StepHeading(6,"Final report")
+                    Text("Session finished",fontSize=22.sp,fontWeight=FontWeight.Bold,color=Teal)
+                    Text("Pages processed: "+completed+"\nRecords received: "+received+"\nUnique services: "+results.distinctBy { it.id }.size+"\nRepeat hits: "+repeatHits+"\nLocal images retained: "+photos.size)
+                    Text(logs.lastOrNull().orEmpty(),color=Muted)
+                    OutlinedButton(onClick={share(false)},modifier=Modifier.fillMaxWidth()){Text("Share CSV")}
+                    OutlinedButton(onClick={share(true)},modifier=Modifier.fillMaxWidth()){Text("Share JSON")}
+                    Text("Reports contain metadata only; imported photos are not included.",color=Muted,fontSize=12.sp)
+                }
             }
         }
-        if (cameraOpen) {
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "A video port is reachable from outside. On your router, turn off port forwarding / UPnP for the camera and change its default password.",
-                color = Ink, fontSize = 13.sp
-            )
+        Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+            if(step>1) OutlinedButton(enabled=!busy,onClick={step--},shape=RoundedCornerShape(14.dp),modifier=Modifier.height(56.dp)){Text("Back")}
+            Button(enabled=!busy && when(step){1->count!=null && count!!>0 && tab=="New search";4->finished;else->true},
+                onClick={
+                    if(step==1) save()
+                    if(step==6) {step=1;count=null;status="";photos=emptyList();results=emptyList();finished=false;tab="New search"}
+                    else step++
+                },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
+                colors=ButtonDefaults.buttonColors(containerColor=Tangerine,contentColor=Color(0xFF2A1100))) {
+                Text(when(step){4->"Review results";5->"Final report";6->"New session";else->"Approve & continue"},fontSize=16.sp,fontWeight=FontWeight.Bold)
+            }
         }
+    }
+    preview?.let { p ->
+        AlertDialog(onDismissRequest={preview=null},title={Text("Image preview")},text={
+            Column {
+                Box(Modifier.fillMaxWidth().height(230.dp).verticalScroll(rememberScrollState())) {
+                    Image(p.bitmap.asImageBitmap(),contentDescription="Image preview",modifier=Modifier.fillMaxWidth().height((230*zoom).dp))
+                }
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
+                    OutlinedButton(onClick={zoom=(zoom-.25f).coerceAtLeast(1f)}){Text("−")}
+                    OutlinedButton(onClick={zoom=(zoom+.25f).coerceAtMost(3f)}){Text("+")}
+                    OutlinedButton(onClick={zoom=1f}){Text("Reset")}
+                }
+            }
+        },confirmButton={TextButton(onClick={preview=null}){Text("Close")}})
     }
 }
 
-@Composable
-private fun ResultCard(
-    title: String,
-    tint: Color,
-    body: String,
-    extra: @Composable (() -> Unit)? = null
-) {
-    Card {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, color = tint, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(6.dp))
-            Text(body, color = Ink, fontSize = 14.sp)
-            extra?.invoke()
+private fun readSettings(raw:String?):List<SearchSettings> = runCatching {
+    val a=JSONArray(raw ?: "[]")
+    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(SearchSettings::parse) }
+}.getOrDefault(emptyList())
+
+@Composable private fun Panel(content:@Composable ColumnScope.()->Unit) {
+    Surface(shape=RoundedCornerShape(20.dp),color=Color.White,shadowElevation=8.dp,modifier=Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp),content=content)
+    }
+}
+@Composable private fun StepHeading(n:Int,label:String) {
+    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+        Surface(shape=RoundedCornerShape(8.dp),color=Tangerine){Text(n.toString(),Modifier.padding(horizontal=9.dp,vertical=4.dp),fontWeight=FontWeight.Bold,color=Color(0xFF2A1100))}
+        Text(label,fontSize=18.sp,fontWeight=FontWeight.Bold,color=Ink)
+    }
+}
+@Composable private fun CheckLine(label:String,checked:Boolean,onChange:(Boolean)->Unit) {
+    Row(verticalAlignment=Alignment.CenterVertically) { Checkbox(checked,onChange);Text(label,Modifier.weight(1f),fontSize=14.sp) }
+}
+@Composable private fun RememberField(label:String,value:String,previous:List<String>,busy:Boolean,onChange:(String)->Unit) {
+    var open by remember { mutableStateOf(false) }
+    OutlinedTextField(value,onValueChange={onChange(it.take(120))},label={Text(label)},singleLine=true,enabled=!busy,modifier=Modifier.fillMaxWidth(),
+        colors=OutlinedTextFieldDefaults.colors(focusedBorderColor=Teal,focusedLabelColor=Teal,cursorColor=Teal))
+    val matches=previous.filter { it.isNotBlank() && it!=value && it.contains(value,true) }.distinct().take(8)
+    if(matches.isNotEmpty()) Box {
+        TextButton(enabled=!busy,onClick={open=true}){Text("Previous values ("+matches.size+")")}
+        DropdownMenu(expanded=open,onDismissRequest={open=false}){matches.forEach{v->DropdownMenuItem(text={Text(v)},onClick={onChange(v);open=false})}}
+    }
+}
+@Composable private fun CountryPicker(code:String,busy:Boolean,change:(String)->Unit) {
+    var open by remember { mutableStateOf(false) }
+    var search by remember { mutableStateOf("") }
+    Box {
+        OutlinedButton(enabled=!busy,onClick={search="";open=true},modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(14.dp)) {
+            Text(countryCodes.firstOrNull { it.first==code }?.second ?: "All countries")
+        }
+        DropdownMenu(expanded=open,onDismissRequest={open=false},modifier=Modifier.heightIn(max=350.dp)) {
+            OutlinedTextField(search,{search=it},placeholder={Text("Find country")},singleLine=true,modifier=Modifier.padding(8.dp))
+            countryCodes.filter{it.second.contains(search,true)||it.first.equals(search,true)}.forEach{(c,n)->
+                DropdownMenuItem(text={Text(n)},onClick={change(c);open=false})
+            }
         }
     }
 }
-
-// ---- Soft 3D building blocks ----
-
-@Composable
-private fun Card(containerColor: Color = Surface, content: @Composable () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = containerColor,
-        shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth()
-    ) { content() }
-}
-
-@Composable
-private fun StepTitle(n: Int, label: String) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Surface(shape = RoundedCornerShape(8.dp), color = Tangerine) {
-            Text(
-                "$n", color = Color(0xFF2A1100), fontWeight = FontWeight.Bold, fontSize = 13.sp,
-                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
-            )
+@Composable private fun Stat(label:String,value:String,modifier:Modifier) {
+    Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=modifier) {
+        Column(Modifier.padding(12.dp),horizontalAlignment=Alignment.CenterHorizontally) {
+            Text(value,fontSize=24.sp,color=Teal,fontWeight=FontWeight.Bold)
+            Text(label,color=Muted,fontSize=12.sp)
         }
-        Spacer(Modifier.width(8.dp))
-        Text(label, color = Ink, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-    }
-}
-
-@Composable
-private fun SoftButton(text: String, filled: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    if (filled) {
-        Button(
-            onClick = onClick,
-            enabled = enabled,
-            shape = RoundedCornerShape(16.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Tangerine, contentColor = Color(0xFF2A1100)),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(56.dp)
-        ) { Text(text, fontSize = 17.sp, fontWeight = FontWeight.Bold) }
-    } else {
-        OutlinedButton(
-            onClick = onClick,
-            enabled = enabled,
-            shape = RoundedCornerShape(14.dp),
-            border = BorderStroke(1.dp, Teal),
-            colors = ButtonDefaults.outlinedButtonColors(contentColor = Teal),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(50.dp)
-        ) { Text(text, fontSize = 15.sp, fontWeight = FontWeight.Bold) }
     }
 }
