@@ -154,25 +154,92 @@ private class GuidedClient {
     @Volatile private var active:Call? = null
     fun cancel() { active?.cancel() }
     fun configured(slot:Int)=keys.getOrNull(slot)?.isNotBlank()==true
-    private fun request(slot:Int,path:String,query:String?=null):JSONObject {
+    @Volatile var lastCountTrace:String = "No count request in this session."
+        private set
+    private fun safeText(value:String):String {
+        var clean=value
+        for(key in keys.filter { it.isNotBlank() }) clean=clean.replace(key,"[REDACTED]")
+        return clean
+    }
+    private fun request(slot:Int,path:String,query:String?=null,trace:MutableList<String>?=null):JSONObject {
+        trace?.add("Endpoint: /"+path+" · API "+(slot+1))
         val key=keys.getOrNull(slot).orEmpty()
         require(key.isNotBlank()) { "Selected API account is not configured." }
         val builder=HttpUrl.Builder().scheme("https").host("api.shodan.io").addPathSegments(path).addQueryParameter("key",key)
         if(query!=null) builder.addQueryParameter("query",query)
         val call=http.newCall(Request.Builder().url(builder.build()).build())
+        val started=System.nanoTime()
         active=call
         try {
             call.execute().use { r ->
-                if(!r.isSuccessful) error("Shodan HTTP "+r.code+". Check the selected API account.")
+                trace?.add("HTTP status: "+r.code)
+                trace?.add("Elapsed: "+((System.nanoTime()-started)/1_000_000L)+" ms")
+                if(!r.isSuccessful) {
+                    val hint=when(r.code) {
+                        400 -> "Query or request rejected"
+                        401 -> "API authentication failed"
+                        403 -> "Access denied by API"
+                        429 -> "Rate limit or quota restriction"
+                        in 500..599 -> "Shodan service error"
+                        else -> "Unexpected HTTP response"
+                    }
+                    trace?.add("Explanation: "+hint)
+                    error("Shodan HTTP "+r.code+": "+hint+".")
+                }
                 return JSONObject(r.body?.string().orEmpty())
             }
-        } catch(e:java.io.IOException) { error("Network request failed. Check your connection.") }
+        } catch(e:java.io.IOException) {
+            val hint=when(e) {
+                is java.net.UnknownHostException -> "DNS lookup failed"
+                is java.net.SocketTimeoutException -> "Connection or response timed out"
+                is javax.net.ssl.SSLException -> "TLS certificate or handshake failed"
+                is java.net.ConnectException -> "Connection could not be established"
+                else -> "Network I/O failed ("+e.javaClass.simpleName+")"
+            }
+            trace?.add("Network error: "+hint)
+            trace?.add("Elapsed: "+((System.nanoTime()-started)/1_000_000L)+" ms")
+            error(hint+".")
+        }
         finally { active=null }
     }
     fun count(s:SearchSettings,slot:Int):Int {
-        val query=buildFilterQuery(s)
-        require(query.isNotBlank()) { "Select at least one filter or enter a keyword." }
-        return request(slot,"shodan/host/count",query).getInt("total").coerceAtLeast(0)
+        val trace=mutableListOf("Count request: "+dateLabel(System.currentTimeMillis()))
+        try {
+            val query=buildFilterQuery(s)
+            trace.add("Query syntax: "+if(query.isBlank()) "empty" else "locally valid")
+            require(query.isNotBlank()) { "Select at least one filter or enter a keyword." }
+            val data=request(slot,"shodan/host/count",query,trace)
+            val n=data.getInt("total").coerceAtLeast(0)
+            trace.add("Matching records: "+n)
+            return n
+        } catch(e:Exception) {
+            trace.add("Result: "+safeText(e.message ?: e.javaClass.simpleName).take(300))
+            throw e
+        } finally { lastCountTrace=safeText(trace.joinToString("\n")) }
+    }
+    fun diagnostic(s:SearchSettings,slot:Int,previous:Int?,previousTime:Long):String {
+        val lines=mutableListOf("EXPOSURE CHECK DIAGNOSTIC","Generated: "+dateLabel(System.currentTimeMillis()),
+            "App version: "+BuildConfig.VERSION_NAME+" ("+BuildConfig.VERSION_CODE+")",
+            "Android: "+android.os.Build.VERSION.RELEASE+" · SDK "+android.os.Build.VERSION.SDK_INT,
+            "Selected account: API "+(slot+1))
+        for(i in keys.indices) lines.add("API "+(i+1)+": "+if(configured(i)) "configured" else "not configured")
+        lines.add("Previous displayed count: "+(previous?.toString() ?: "none"))
+        lines.add("Previous check: "+dateLabel(previousTime))
+        lines.add("Query length: "+runCatching { buildFilterQuery(s).length }.getOrDefault(0))
+        lines.add("Selected filter names: "+(listOfNotNull("country".takeIf { s.country.isNotBlank() },"city".takeIf { s.city.isNotBlank() })+s.filters.keys).joinToString(", ").ifBlank { "none" })
+        lines.add("Keyword present: "+s.keyword.isNotBlank())
+        lines.add("\nPrevious count request:\n"+lastCountTrace)
+        val accountInfo=info(slot)
+        lines.add("\nSelected API status: "+if(!accountInfo.configured) "not configured" else if(accountInfo.error.isNotBlank()) accountInfo.error else "valid")
+        lines.add("Plan: "+accountInfo.plan.ifBlank { "not reported" })
+        lines.add("Query credits: "+(accountInfo.credits?.toString() ?: "not reported"))
+        runCatching { count(s,slot) }.onSuccess { n ->
+            lines.add("\nFresh count: "+n)
+            if(n==0) lines.add("Shodan returned zero matching service records; this is distinct from an HTTP or connection failure.")
+        }.onFailure { lines.add("\nFresh count failed: "+(it.message ?: it.javaClass.simpleName)) }
+        lines.add(lastCountTrace)
+        lines.add("\nNo API keys, device addresses or raw response bodies included.")
+        return safeText(lines.joinToString("\n"))
     }
     fun info(slot:Int):ApiStatus {
         if(!configured(slot)) return ApiStatus(slot,false)
@@ -221,6 +288,7 @@ private fun GuidedExposure() {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("guided_exposure",Context.MODE_PRIVATE) }
     val client = remember { GuidedClient() }
+    val balanceClient = remember { GuidedClient() }
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val restored=remember { runCatching { JSONObject(prefs.getString("session","{}") ?: "{}") }.getOrDefault(JSONObject()) }
@@ -237,7 +305,20 @@ private fun GuidedExposure() {
     var lastChecked by remember { mutableLongStateOf(restored.optLong("checked",0L)) }
     var account by remember { mutableIntStateOf(prefs.getInt("account",0).coerceIn(0,1)) }
     var apiStatuses by remember { mutableStateOf(List(2){ApiStatus(it,client.configured(it))}) }
-    var apiOpen by remember { mutableStateOf(false) }
+    var creditsLoading by remember { mutableStateOf(true) }
+    var creditChecked by remember { mutableLongStateOf(0L) }
+    var creditRefresh by remember { mutableIntStateOf(0) }
+    var diagnosticReport by remember { mutableStateOf("") }
+    var diagnosticOpen by remember { mutableStateOf(false) }
+    LaunchedEffect(creditRefresh,step) {
+        if(step==1) {
+            creditsLoading=true
+            try {
+                apiStatuses=withContext(Dispatchers.IO) { (0..1).map { balanceClient.info(it) } }
+                creditChecked=System.currentTimeMillis()
+            } finally { creditsLoading=false }
+        }
+    }
     var extrasOpen by remember { mutableStateOf(false) }
     var editMode by remember { mutableStateOf("") }
     var editText by remember { mutableStateOf("") }
@@ -345,6 +426,27 @@ private fun GuidedExposure() {
                 }
             }
         }
+        if(step==1) Surface(shape=RoundedCornerShape(14.dp),color=Color.White,shadowElevation=4.dp,modifier=Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal=10.dp,vertical=6.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                    apiStatuses.forEach { a ->
+                        Column(Modifier.weight(1f)) {
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                RadioButton(selected=account==a.slot,enabled=a.configured&&!busy,onClick={account=a.slot},
+                                    modifier=Modifier.size(32.dp))
+                                Text("API "+(a.slot+1),fontWeight=FontWeight.Bold,fontSize=13.sp)
+                            }
+                            Text(if(!a.configured) "Not configured" else if(creditsLoading) "Checking…" else if(a.error.isNotBlank()) "Check failed" else if(a.credits==null) "Not reported" else formatted(a.credits)+" credits",
+                                color=if(a.error.isNotBlank()||a.credits==0) Danger else Teal,fontWeight=FontWeight.Bold,fontSize=13.sp)
+                        }
+                    }
+                }
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text(if(creditsLoading) "Refreshing balances" else if(creditChecked>0L) "Balances checked" else "Balances unavailable",color=Muted,fontSize=11.sp,modifier=Modifier.weight(1f))
+                    TextButton(enabled=!creditsLoading,onClick={creditRefresh++},contentPadding=PaddingValues(horizontal=6.dp,vertical=0.dp),modifier=Modifier.height(32.dp)){Text("Refresh",fontSize=12.sp)}
+                }
+            }
+        }
         Column(Modifier.weight(1f).verticalScroll(scroll),verticalArrangement=Arrangement.spacedBy(14.dp)) {
             when(step) {
                 1 -> {
@@ -373,24 +475,6 @@ private fun GuidedExposure() {
                     } else {
                         Panel {
                             StepHeading(1,"Build your search")
-                            OutlinedButton(enabled=!busy,onClick={apiOpen=!apiOpen},modifier=Modifier.fillMaxWidth()){Text("API accounts · API "+(account+1))}
-                            if(apiOpen) {
-                                Text("Select the paid account to use. Keys are not shown.",color=Muted,fontSize=12.sp)
-                                apiStatuses.forEach { a ->
-                                    Surface(color=Tray,shape=RoundedCornerShape(12.dp),modifier=Modifier.fillMaxWidth()) {
-                                        Column(Modifier.padding(12.dp)) {
-                                            Row(verticalAlignment=Alignment.CenterVertically) {
-                                                RadioButton(selected=account==a.slot,enabled=a.configured&&!busy,onClick={account=a.slot})
-                                                Text("API "+(a.slot+1),fontWeight=FontWeight.Bold)
-                                            }
-                                            Text(if(!a.configured) "Not configured" else if(a.error.isNotBlank()) a.error else if(a.credits==null) "Configured · balance not checked" else "Query credits: "+formatted(a.credits)+(if(a.plan.isNotBlank()) " · "+a.plan else ""),color=Muted,fontSize=13.sp)
-                                        }
-                                    }
-                                }
-                                OutlinedButton(enabled=!busy,onClick={
-                                    busy=true;scope.launch { try { apiStatuses=withContext(Dispatchers.IO){(0..1).map { client.info(it) }} } finally {busy=false} }
-                                },modifier=Modifier.fillMaxWidth()){Text("Check both API accounts")}
-                            }
                             OutlinedButton(enabled=!busy,onClick={extrasOpen=!extrasOpen},modifier=Modifier.fillMaxWidth()){Text("Search tools")}
                             if(extrasOpen) {
                                 Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
@@ -474,6 +558,18 @@ private fun GuidedExposure() {
                             count?.let { Text(it.toString()+" matching records · "+available+" pages · count uses 0 query credits",color=Ok,fontWeight=FontWeight.Bold) }
                             if(lastChecked>0L) Text("Last checked: "+dateLabel(lastChecked),color=Muted,fontSize=12.sp)
                             if(status.isNotBlank()) Text(status,color=Muted,fontSize=13.sp)
+                            OutlinedButton(enabled=!busy,onClick={
+                                val s=settings; val slot=account; val oldCount=count; val oldTime=lastChecked
+                                busy=true
+                                scope.launch {
+                                    try {
+                                        diagnosticReport=withContext(Dispatchers.IO){client.diagnostic(s,slot,oldCount,oldTime)}
+                                        diagnosticOpen=true
+                                    } catch(e:CancellationException){throw e}
+                                      catch(e:Exception){diagnosticReport="Diagnostic could not complete.";diagnosticOpen=true}
+                                    finally {busy=false}
+                                }
+                            },modifier=Modifier.fillMaxWidth()){Text("Run diagnostics")}
                             CheckLine("Remember search configuration",rememberSearch){rememberSearch=it}
                             OutlinedButton(enabled=query!=null&&!busy,onClick={val preset=settings;favourites=(listOf(preset)+favourites.filterNot { it==preset }).take(50);persist()}) { Text("Save favourite") }
                         }
@@ -594,6 +690,15 @@ private fun GuidedExposure() {
             }
         }
     }
+    if(diagnosticOpen) AlertDialog(onDismissRequest={diagnosticOpen=false},title={Text("Search diagnostic report")},text={
+        Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+            Text("Copy this report and paste it into your chat. No API keys or raw response bodies are included.",fontSize=12.sp,color=Muted)
+            Column(Modifier.heightIn(max=340.dp).verticalScroll(rememberScrollState())) {
+                Text(diagnosticReport,fontSize=12.sp)
+            }
+        }
+    },confirmButton={TextButton(onClick={clipboard.setText(AnnotatedString(diagnosticReport));diagnosticOpen=false}){Text("Copy report")}},
+        dismissButton={TextButton(onClick={diagnosticOpen=false}){Text("Close")}})
     if(editMode.isNotBlank()) AlertDialog(onDismissRequest={editMode=""},title={Text(editMode)},text={
         Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
             if(editMode=="Save named preset") OutlinedTextField(presetName,{presetName=it.take(80)},label={Text("Preset name")},singleLine=true)
