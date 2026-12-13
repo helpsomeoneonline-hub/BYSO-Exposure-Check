@@ -326,7 +326,7 @@ private fun GuidedExposure() {
                 1 -> {
                     Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                         listOf("New search","History","Favourites").forEach { t ->
-                            FilterChip(selected=tab==t,onClick={tab=t},label={Text(t,fontSize=12.sp)},
+                            FilterChip(selected=tab==t,enabled=!busy,onClick={tab=t},label={Text(t,fontSize=12.sp)},
                                 colors=FilterChipDefaults.filterChipColors(selectedContainerColor=Teal,selectedLabelColor=Color.White),
                                 modifier=Modifier.weight(1f))
                         }
@@ -339,7 +339,7 @@ private fun GuidedExposure() {
                             items.forEach { s ->
                                 Text(s.ip + "  " + s.country + "  " + s.filters.values.joinToString(" "),color=Ink)
                                 Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                                    OutlinedButton(onClick={choose(s)}) { Text("Use") }
+                                    OutlinedButton(enabled=!busy,onClick={choose(s)}) { Text("Use") }
                                     OutlinedButton(onClick={favourites=if(s in favourites) favourites-s else favourites+s;persist()}) { Text(if(s in favourites) "Unstar" else "Star") }
                                     OutlinedButton(onClick={if(tab=="History") history=history-s else favourites=favourites-s;persist()}) { Text("Delete") }
                                 }
@@ -501,6 +501,7 @@ private fun GuidedExposure() {
             Button(enabled=!busy && when(step){1->count!=null && count!!>0 && tab=="New search";4->finished;else->true},
                 onClick={
                     if(step==1) save()
+                    if(step==3) finished=false
                     if(step==6) {step=1;count=null;status="";photos=emptyList();results=emptyList();finished=false;tab="New search"}
                     else step++
                 },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
@@ -527,7 +528,7 @@ private fun GuidedExposure() {
 
 private fun readSettings(raw:String?):List<SearchSettings> = runCatching {
     val a=JSONArray(raw ?: "[]")
-    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let(SearchSettings::parse) }
+    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let { o -> SearchSettings.parse(o) } }
 }.getOrDefault(emptyList())
 
 @Composable private fun Panel(content:@Composable ColumnScope.()->Unit) {
