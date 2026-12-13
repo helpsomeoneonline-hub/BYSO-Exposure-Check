@@ -157,6 +157,7 @@ private class GuidedClient {
     fun configured(slot:Int)=keys.getOrNull(slot)?.isNotBlank()==true
     @Volatile var lastCountTrace:String = "No count request in this session."
         private set
+    fun redactDiagnostic(value:String):String = safeText(value)
     private fun safeText(value:String):String {
         var clean=value
         for(key in keys.filter { it.isNotBlank() }) clean=clean.replace(key,"[REDACTED]")
@@ -313,8 +314,11 @@ private fun GuidedExposure() {
     var creditsLoading by remember { mutableStateOf(true) }
     var creditChecked by remember { mutableLongStateOf(0L) }
     var creditRefresh by remember { mutableIntStateOf(0) }
-    var diagnosticReport by remember { mutableStateOf("") }
     var diagnosticOpen by remember { mutableStateOf(false) }
+    var diagnosticAll by remember { mutableStateOf(false) }
+    var diagnosticRunning by remember { mutableStateOf(false) }
+    var diagnosticNetwork by remember { mutableStateOf("") }
+    var diagnosticPage by remember { mutableIntStateOf(1) }
     LaunchedEffect(creditRefresh,step) {
         if(step==1) {
             creditsLoading=true
@@ -489,13 +493,109 @@ private fun GuidedExposure() {
     val validation=runCatching { buildFilterQuery(settings) }
     val filtersPreview = validation.getOrNull()
     val query = filtersPreview?.takeIf { it.isNotBlank() }
+    fun stageDiagnostic(page:Int,all:Boolean):String {
+        val out=mutableListOf("EXPOSURE CHECK DIAGNOSTIC",
+            "Generated: "+dateLabel(System.currentTimeMillis()),
+            "App: "+BuildConfig.VERSION_NAME+" ("+BuildConfig.VERSION_CODE+")",
+            "Android: "+android.os.Build.VERSION.RELEASE+" · SDK "+android.os.Build.VERSION.SDK_INT,
+            "Current screen: "+step+" / 6 · "+titles[step-1],
+            "Working: "+busy,
+            "Report scope: "+if(all) "Entire session" else "Stage "+page)
+        val sections=if(all) (1..6).toList() else listOf(page)
+        for(n in sections) {
+            out.add("\nSTAGE "+n+" — "+titles[n-1])
+            when(n) {
+                1 -> {
+                    out.add("Selected account: API "+(account+1))
+                    apiStatuses.forEach { a ->
+                        out.add("API "+(a.slot+1)+": "+if(!a.configured) "not configured" else if(creditsLoading) "checking" else if(a.error.isNotBlank()) "check failed" else (a.credits?.toString() ?: "not reported")+" credits")
+                    }
+                    out.add("Balance checked: "+dateLabel(creditChecked))
+                    out.add("Validation: "+(validation.exceptionOrNull()?.message ?: if(query==null) "No query" else "Passed"))
+                    out.add("Applied filter names: "+(listOfNotNull("country".takeIf { settings.country.isNotBlank() },"city".takeIf { settings.city.isNotBlank() })+settings.filters.filterValues { it.isNotBlank() }.keys).joinToString(", ").ifBlank { "none" })
+                    out.add("City enabled: "+cityEnabled+" · applied: "+settings.city.isNotBlank())
+                    out.add("Keyword present: "+settings.keyword.isNotBlank())
+                    out.add("Query length: "+(query?.length ?: 0))
+                    out.add("Displayed matching records: "+(count?.toString() ?: "not counted"))
+                    out.add("Last checked: "+dateLabel(lastChecked))
+                    out.add("Status: "+status.ifBlank { "No current status" })
+                    out.add("Last count request:\n"+client.lastCountTrace)
+                    if(diagnosticNetwork.isNotBlank()) out.add("\nExplicit fresh API check:\n"+diagnosticNetwork)
+                }
+                2 -> {
+                    out.add("Shodan matching records: "+(count?.toString() ?: "not counted"))
+                    out.add("Estimated available pages: "+available)
+                    out.add("Selected estimated pages: "+selectedPages)
+                    out.add("Estimated records: "+recordEstimate)
+                    out.add("Page estimate valid: "+pageEntryValid)
+                    out.add("Local inventory entries: "+inventory.size)
+                    out.add("Local available pages: "+estimatedPages(inventory.size))
+                    out.add("Local page limit: "+(localPages.toIntOrNull()?.toString() ?: "invalid"))
+                    out.add("Local result limit: "+(localLimit.toIntOrNull()?.toString() ?: "invalid"))
+                    out.add("Local delay (ms): "+(localDelay.toIntOrNull()?.toString() ?: "invalid"))
+                    out.add("Remove exact duplicate entries: "+dedupeRows)
+                    out.add("Local configuration valid: "+localConfigValid)
+                    out.add("Inventory status: "+inventoryNote.ifBlank { "No inventory imported" })
+                    out.add("Shodan pages are estimates; only imported records are processed.")
+                }
+                3 -> {
+                    out.add("Local gallery enabled: "+importImages)
+                    out.add("Exact image deduplication: "+imageDuplicates)
+                    out.add("Blank / flat / dark detection: "+detect)
+                    out.add("Imported images retained: "+photos.size)
+                    out.add("Flagged images: "+photos.count { it.flagged })
+                    out.add("Identical image copies retained: "+(photos.size-photos.distinctBy { it.hash }.size))
+                    out.add("Image import status: "+photoNote.ifBlank { "No images imported" })
+                    out.add("No remote authentication or snapshot requests.")
+                }
+                4 -> {
+                    out.add("Processing state: "+if(busy) "Working" else if(finished) "Completed" else if(logs.lastOrNull()=="Stopped by user.") "Aborted" else if(logs.lastOrNull()=="Local processing failed.") "Failed" else "Not completed")
+                    out.add("Local planned pages: "+plannedPages+" · processed: "+processedPages)
+                    out.add("Local planned rows: "+plannedRows+" · examined: "+processedRows)
+                    out.add("Retained entries: "+localResults.size)
+                    out.add("Duplicate entries: "+duplicateRows)
+                    out.add("Recent processing log:\n"+logs.takeLast(100).joinToString("\n").ifBlank { "No processing started" })
+                }
+                5 -> {
+                    out.add("Aggregate Shodan count: "+((reportCount ?: count)?.toString() ?: "not counted"))
+                    out.add("Local records retained: "+localResults.size)
+                    out.add("Records examined: "+processedRows)
+                    out.add("Duplicate entries: "+duplicateRows)
+                    out.add("Images retained: "+photos.size)
+                    out.add("Images flagged: "+photos.count { it.flagged })
+                    out.add("Gallery enabled: "+importImages)
+                    out.add("Results display limit: first 100 local records; full local list in JSON.")
+                }
+                6 -> {
+                    out.add("Session completed: "+finished)
+                    out.add("Aggregate matching records: "+((reportCount ?: count)?.toString() ?: "not counted"))
+                    out.add("Estimated pages: "+available+" · selected: "+selectedPages)
+                    out.add("Selected estimated records: "+recordEstimate)
+                    out.add("Local pages processed: "+processedPages)
+                    out.add("Local entries examined: "+processedRows+" · retained: "+localResults.size+" · duplicates: "+duplicateRows)
+                    out.add("Local images retained: "+photos.size)
+                    out.add("CSV: aggregate summary. JSON: summary and imported local results.")
+                    out.add("Last processing status: "+logs.lastOrNull().orEmpty().ifBlank { "No processing started" })
+                }
+            }
+        }
+        out.add("\nNo API keys, raw queries, inventory entries, image contents or raw API response bodies included.")
+        return client.redactDiagnostic(out.joinToString("\n"))
+    }
     val scroll = rememberScrollState()
     LaunchedEffect(step) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().background(Bg).padding(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
         Surface(shape=RoundedCornerShape(22.dp),color=Teal,shadowElevation=10.dp,modifier=Modifier.fillMaxWidth()) {
             Column(Modifier.padding(18.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                 Text("Exposure Check",color=Color.White,fontSize=26.sp,fontWeight=FontWeight.Bold)
-                Text("Step " + step + " of 6  ·  " + titles[step-1],color=Color(0xFFCFEFF1),fontSize=14.sp)
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    Text("Step " + step + " of 6  ·  " + titles[step-1],color=Color(0xFFCFEFF1),fontSize=14.sp,modifier=Modifier.weight(1f))
+                    TextButton(onClick={
+                        diagnosticPage=step;diagnosticAll=false;diagnosticNetwork="";diagnosticOpen=true
+                    },contentPadding=PaddingValues(horizontal=6.dp,vertical=0.dp),modifier=Modifier.height(36.dp)){
+                        Text("Diagnostics",color=Color.White,fontWeight=FontWeight.Bold,fontSize=12.sp)
+                    }
+                }
                 Row(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
                     (1..6).forEach { n -> Box(Modifier.weight(1f).height(4.dp).background(
                         if(n<=step) Tangerine else Color.White.copy(alpha=.3f),RoundedCornerShape(4.dp))) }
@@ -638,18 +738,6 @@ private fun GuidedExposure() {
                             count?.let { Text(it.toString()+" matching records · "+available+" pages · count uses 0 query credits",color=Ok,fontWeight=FontWeight.Bold) }
                             if(lastChecked>0L) Text("Last checked: "+dateLabel(lastChecked),color=Muted,fontSize=12.sp)
                             if(status.isNotBlank()) Text(status,color=Muted,fontSize=13.sp)
-                            OutlinedButton(enabled=!busy,onClick={
-                                val s=settings; val slot=account; val oldCount=count; val oldTime=lastChecked
-                                busy=true
-                                scope.launch {
-                                    try {
-                                        diagnosticReport=withContext(Dispatchers.IO){client.diagnostic(s,slot,oldCount,oldTime)}
-                                        diagnosticOpen=true
-                                    } catch(e:CancellationException){throw e}
-                                      catch(e:Exception){diagnosticReport="Diagnostic could not complete.";diagnosticOpen=true}
-                                    finally {busy=false}
-                                }
-                            },modifier=Modifier.fillMaxWidth()){Text("Run diagnostics")}
                             CheckLine("Remember search configuration",rememberSearch){rememberSearch=it}
                             OutlinedButton(enabled=query!=null&&!busy,onClick={val preset=settings;favourites=(listOf(preset)+favourites.filterNot { it==preset }).take(50);persist()}) { Text("Save favourite") }
                         }
@@ -806,15 +894,32 @@ private fun GuidedExposure() {
         runCatching { acceptInventory(inventoryPaste) }.onFailure { inventoryNote=it.message ?: "Invalid inventory." }
         inventoryDialog=false
     }){Text("Import")}},dismissButton={TextButton(onClick={inventoryDialog=false}){Text("Cancel")}})
-    if(diagnosticOpen) AlertDialog(onDismissRequest={diagnosticOpen=false},title={Text("Search diagnostic report")},text={
-        Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-            Text("Copy this report and paste it into your chat. No API keys or raw response bodies are included.",fontSize=12.sp,color=Muted)
-            Column(Modifier.heightIn(max=340.dp).verticalScroll(rememberScrollState())) {
-                Text(diagnosticReport,fontSize=12.sp)
+    if(diagnosticOpen) {
+        val currentReport=stageDiagnostic(diagnosticPage,diagnosticAll)
+        AlertDialog(onDismissRequest={diagnosticOpen=false},title={Text(if(diagnosticAll) "Session diagnostics" else "Stage "+diagnosticPage+" diagnostics")},text={
+            Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                Text("Live state. Copy the current report to share. Sensitive values are excluded.",fontSize=12.sp,color=Muted)
+                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected=!diagnosticAll,onClick={diagnosticAll=false},label={Text("This page")})
+                    FilterChip(selected=diagnosticAll,onClick={diagnosticAll=true},label={Text("All pages")})
+                }
+                if(diagnosticPage==1 || diagnosticAll) OutlinedButton(enabled=!busy&&!diagnosticRunning,onClick={
+                    val s=settings;val slot=account;val oldCount=count;val oldTime=lastChecked
+                    diagnosticRunning=true;busy=true
+                    scope.launch {
+                        try { diagnosticNetwork=withContext(Dispatchers.IO){client.diagnostic(s,slot,oldCount,oldTime)} }
+                        catch(e:CancellationException){throw e}
+                        catch(e:Exception){diagnosticNetwork="Fresh API check could not complete."}
+                        finally {diagnosticRunning=false;busy=false}
+                    }
+                },modifier=Modifier.fillMaxWidth()){Text(if(diagnosticRunning) "Checking API…" else "Test selected API")}
+                Column(Modifier.heightIn(max=340.dp).verticalScroll(rememberScrollState())) {
+                    Text(currentReport,fontSize=12.sp)
+                }
             }
-        }
-    },confirmButton={TextButton(onClick={clipboard.setText(AnnotatedString(diagnosticReport));diagnosticOpen=false}){Text("Copy report")}},
-        dismissButton={TextButton(onClick={diagnosticOpen=false}){Text("Close")}})
+        },confirmButton={TextButton(onClick={clipboard.setText(AnnotatedString(currentReport))}){Text("Copy report")}},
+            dismissButton={TextButton(onClick={diagnosticOpen=false}){Text("Close")}})
+    }
     if(editMode.isNotBlank()) AlertDialog(onDismissRequest={editMode=""},title={Text(editMode)},text={
         Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
             if(editMode=="Save named preset") OutlinedTextField(presetName,{presetName=it.take(80)},label={Text("Preset name")},singleLine=true)
