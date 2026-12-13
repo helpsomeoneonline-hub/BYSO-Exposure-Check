@@ -65,52 +65,16 @@ private val countryCodes = listOf("" to "All countries") + Locale.getISOCountrie
     it to Locale("", it).getDisplayCountry(Locale.ENGLISH)
 }.sortedBy { it.second }
 
-private data class SearchSettings(val ip: String = "", val country: String = "", val city: String = "",
-    val keyword: String = "", val filters: Map<String,String> = emptyMap()) {
-    fun json(): JSONObject = JSONObject().put("ip",ip).put("country",country).put("city",city)
-        .put("keyword",keyword).put("filters",JSONObject(filters))
+private data class SearchSettings(val country:String="",val city:String="",val keyword:String="",val filters:Map<String,String> = emptyMap()) {
+    fun json():JSONObject = JSONObject().put("country",country).put("city",city).put("keyword",keyword).put("filters",JSONObject(filters))
     companion object {
-        fun parse(o: JSONObject): SearchSettings {
-            val f = o.optJSONObject("filters") ?: JSONObject()
-            return SearchSettings(o.optString("ip"),o.optString("country"),o.optString("city"),
-                o.optString("keyword"),f.keys().asSequence().filter { it in filterNames }
-                    .associateWith { f.optString(it) })
+        fun parse(o:JSONObject):SearchSettings {
+            val f=o.optJSONObject("filters") ?: JSONObject()
+            return SearchSettings(o.optString("country"),o.optString("city"),o.optString("keyword"),
+                f.keys().asSequence().filter { it in filterNames }.associateWith { f.optString(it) })
         }
     }
 }
-
-private fun validPublicIp(s: String): Boolean {
-    if (!s.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))) return false
-    val a = s.split('.').map { it.toInt() }
-    return a.all { it in 0..255 } && a[0] in 1..223 && a[0] !in listOf(10,127) &&
-        !(a[0] == 169 && a[1] == 254) && !(a[0] == 172 && a[1] in 16..31) &&
-        !(a[0] == 192 && a[1] == 168) && !(a[0] == 100 && a[1] in 64..127)
-}
-private fun ipv4Number(s: String): Long? {
-    if (!s.matches(Regex("[0-9]{1,3}(\\.[0-9]{1,3}){3}"))) return null
-    val parts = s.split('.').map { it.toInt() }
-    if (parts.any { it !in 0..255 }) return null
-    return parts.fold(0L) { acc, part -> (acc shl 8) or part.toLong() }
-}
-private fun normalizeRange(raw: String): String? {
-    val pieces = raw.trim().split('/')
-    if (pieces.size !in 1..2 || !validPublicIp(pieces[0])) return null
-    val bits = if(pieces.size == 1) 32 else pieces[1].toIntOrNull() ?: return null
-    if (bits !in 24..32) return null
-    val ip = ipv4Number(pieces[0]) ?: return null
-    val base = (ip shr (32-bits)) shl (32-bits)
-    val text = listOf(24,16,8,0).joinToString(".") { ((base shr it) and 255).toString() }
-    return text + "/" + bits
-}
-private fun inRange(ip:String,range:String):Boolean {
-    val normalized = normalizeRange(range) ?: return false
-    val parts = normalized.split('/')
-    val value = ipv4Number(ip) ?: return false
-    val base = ipv4Number(parts[0]) ?: return false
-    val shift = 32-parts[1].toInt()
-    return (value shr shift) == (base shr shift)
-}
-private data class MonitoredRange(val name:String,val cidr:String)
 private fun plain(s: String) = s.length <= 120 && s.all { it.isLetterOrDigit() || it in " .,_-/" }
 private fun buildFilterQuery(s: SearchSettings): String {
     require(s.country.isEmpty() || s.country in Locale.getISOCountries()) { "Invalid country." }
@@ -132,72 +96,33 @@ private fun buildFilterQuery(s: SearchSettings): String {
     if(s.keyword.isNotBlank()) q.add("\"" + s.keyword.trim() + "\"")
     return q.joinToString(" ")
 }
-private fun buildScopedQuery(s: SearchSettings): String {
-    val range = normalizeRange(s.ip) ?: error("Select a registered network.")
-    return listOf("net:" + range, buildFilterQuery(s)).filter { it.isNotBlank() }.joinToString(" ")
-}
-
 private class GuidedClient {
-    private val keys = listOf(BuildConfig.SHODAN_KEY_1, BuildConfig.SHODAN_KEY_2).filter { it.isNotBlank() }
+    private val keys = listOf(BuildConfig.SHODAN_KEY_1,BuildConfig.SHODAN_KEY_2).filter { it.isNotBlank() }
     private val http = OkHttpClient.Builder().connectTimeout(12,TimeUnit.SECONDS)
         .readTimeout(20,TimeUnit.SECONDS).callTimeout(30,TimeUnit.SECONDS).build()
-    @Volatile private var active: Call? = null
+    @Volatile private var active:Call? = null
     fun cancel() { active?.cancel() }
-    private fun getRaw(path:String,params:Map<String,String> = emptyMap()):String {
-        val key = keys.firstOrNull() ?: error("No Shodan key configured in this build.")
-        val b = HttpUrl.Builder().scheme("https").host("api.shodan.io").addPathSegments(path)
-            .addQueryParameter("key",key)
-        params.forEach { (k,v) -> b.addQueryParameter(k,v) }
-        val call = http.newCall(Request.Builder().url(b.build()).build())
-        active = call
-        try {
-            call.execute().use { r ->
-                if(!r.isSuccessful) error("Shodan HTTP " + r.code + ". Check your API key and plan.")
-                return r.body?.string().orEmpty()
-            }
-        } finally { active = null }
-    }
-    fun monitoredRanges():List<MonitoredRange> {
-        val alerts = JSONArray(getRaw("shodan/alert/info"))
-        val out = mutableListOf<MonitoredRange>()
-        for(i in 0 until alerts.length()) {
-            val alert = alerts.optJSONObject(i) ?: continue
-            val ips = alert.optJSONObject("filters")?.optJSONArray("ip") ?: continue
-            for(j in 0 until ips.length()) {
-                val cidr = normalizeRange(ips.optString(j)) ?: continue
-                out.add(MonitoredRange(alert.optString("name","Registered network"),cidr))
-            }
+    fun count(s:SearchSettings):Int {
+        val query=buildFilterQuery(s)
+        require(query.isNotBlank()) { "Select at least one filter or enter a keyword." }
+        require(keys.isNotEmpty()) { "No Shodan key configured in this build." }
+        var message="Shodan request failed."
+        for(key in keys) {
+            val url=HttpUrl.Builder().scheme("https").host("api.shodan.io")
+                .addPathSegments("shodan/host/count").addQueryParameter("key",key)
+                .addQueryParameter("query",query).build()
+            val call=http.newCall(Request.Builder().url(url).build())
+            active=call
+            try {
+                call.execute().use { r ->
+                    if(r.isSuccessful) return JSONObject(r.body?.string().orEmpty()).getInt("total").coerceAtLeast(0)
+                    message="Shodan HTTP "+r.code+". Check your key, plan or filters."
+                    if(r.code !in listOf(401,403,429)) error(message)
+                }
+            } finally { active=null }
         }
-        return out.distinctBy { it.cidr }.sortedBy { it.name }
+        error(message)
     }
-    private fun verify(s:SearchSettings) {
-        require(monitoredRanges().any { it.cidr == s.ip }) {
-            "Select an active registered network in Shodan Monitor."
-        }
-    }
-    fun count(s:SearchSettings):Pair<SearchSettings,Int> {
-        val q = buildScopedQuery(s)
-        verify(s)
-        return s to JSONObject(getRaw("shodan/host/count",mapOf("query" to q))).getInt("total").coerceAtLeast(0)
-    }
-    fun page(s:SearchSettings,n:Int):List<IndexedService> {
-        val q = buildScopedQuery(s)
-        verify(s)
-        val a = JSONObject(getRaw("shodan/host/search",mapOf("query" to q,"page" to n.toString()))).optJSONArray("matches") ?: JSONArray()
-        return (0 until a.length()).mapNotNull { i ->
-            val m = a.optJSONObject(i) ?: return@mapNotNull null
-            val ip = m.optString("ip_str")
-            if(!inRange(ip,s.ip)) return@mapNotNull null
-            IndexedService(ip,m.optInt("port"),m.optString("transport"),m.optString("product"),
-                m.optString("version"),m.optString("timestamp"))
-        }
-    }
-}
-private data class IndexedService(val ip:String,val port:Int,val transport:String,val product:String,
-    val version:String,val time:String) {
-    val id get() = ip + "|" + port + "|" + transport
-    fun json() = JSONObject().put("ip",ip).put("port",port).put("transport",transport)
-        .put("product",product).put("version",version).put("timestamp",time)
 }
 private data class LocalPhoto(val uri: Uri,val bitmap: Bitmap,val hash: String,val flagged: Boolean)
 private fun loadPhoto(context:Context,uri:Uri,detect:Boolean): LocalPhoto? = runCatching {
@@ -242,33 +167,20 @@ private fun GuidedExposure() {
     val clipboard = LocalClipboardManager.current
     var step by remember { mutableIntStateOf(1) }
     var tab by remember { mutableStateOf("New search") }
-    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings()).copy(ip="")) }
+    var settings by remember { mutableStateOf(runCatching { SearchSettings.parse(JSONObject(prefs.getString("last","{}") ?: "{}")) }.getOrDefault(SearchSettings())) }
     var history by remember { mutableStateOf(readSettings(prefs.getString("history","[]"))) }
     var favourites by remember { mutableStateOf(readSettings(prefs.getString("favourites","[]"))) }
     var selected by remember { mutableStateOf(settings.filters.keys.toSet()) }
     var rememberSearch by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
-    var monitored by remember { mutableStateOf<List<MonitoredRange>>(emptyList()) }
-    var monitorStatus by remember { mutableStateOf("Loading registered networks…") }
-    var monitorBusy by remember { mutableStateOf(false) }
-    var authorized by remember { mutableStateOf(false) }
     var count by remember { mutableStateOf<Int?>(null) }
-    var pages by remember { mutableIntStateOf(1) }
-    var limit by remember { mutableStateOf("100") }
-    var delayMs by remember { mutableStateOf("1500") }
-    var threshold by remember { mutableStateOf("85") }
-    var duplicates by remember { mutableStateOf(true) }
-    var stopRepeats by remember { mutableStateOf(true) }
+    var reportCount by remember { mutableStateOf<Int?>(null) }
     var importImages by remember { mutableStateOf(true) }
     var detect by remember { mutableStateOf(true) }
     var imageDuplicates by remember { mutableStateOf(true) }
     var job by remember { mutableStateOf<Job?>(null) }
-    var results by remember { mutableStateOf<List<IndexedService>>(emptyList()) }
     var logs by remember { mutableStateOf<List<String>>(emptyList()) }
-    var completed by remember { mutableIntStateOf(0) }
-    var repeatHits by remember { mutableIntStateOf(0) }
-    var received by remember { mutableIntStateOf(0) }
     var finished by remember { mutableStateOf(false) }
     var photos by remember { mutableStateOf<List<LocalPhoto>>(emptyList()) }
     var photoNote by remember { mutableStateOf("") }
@@ -286,87 +198,46 @@ private fun GuidedExposure() {
             .putString("favourites",JSONArray(favourites.map { it.json() }).toString()).apply()
     }
     fun invalidate(new:SearchSettings) { settings = new; count = null; status = "" }
-    fun refreshNetworks() {
-        if(monitorBusy || busy) return
-        monitorBusy = true; authorized = false; count = null; status = ""; monitored = emptyList()
-        monitorStatus = "Loading registered networks…"
-        scope.launch {
-            try {
-                val networks = withContext(Dispatchers.IO) { client.monitoredRanges() }
-                monitored = networks
-                if(networks.none { it.cidr == settings.ip }) settings = settings.copy(ip="")
-                monitorStatus = if(networks.isEmpty()) "No eligible registered IPv4 networks. Add your authorized assets in Shodan Monitor (single IP or /24–/32), then refresh." else "Select a registered network."
-            } catch(e:CancellationException) { throw e }
-              catch(e:Exception) { monitorStatus = e.message ?: "Could not load registered networks." }
-            finally { monitorBusy = false }
-        }
-    }
-    LaunchedEffect(Unit) { refreshNetworks() }
-    fun choose(s:SearchSettings) { invalidate(s.copy(ip=settings.ip)); selected = s.filters.keys; tab = "New search" }
+    fun choose(s:SearchSettings) { invalidate(s); selected=s.filters.keys; tab="New search" }
     fun save() {
         if(rememberSearch) {
-            val preset = settings.copy(ip="")
+            val preset = settings
             history = (listOf(preset) + history.filterNot { it == preset }).take(50)
             prefs.edit().putString("last",preset.json().toString()).apply()
             persist()
         }
     }
     fun share(json:Boolean) {
-        val payload = if(json) JSONObject().put("query",runCatching { buildScopedQuery(settings) }.getOrDefault(""))
-            .put("pages",completed).put("repeatHits",repeatHits).put("received",received)
-            .put("results",JSONArray(results.map { it.json() })).toString(2)
-        else "ip,port,transport,product,version,timestamp\n" + results.joinToString("\n") { r ->
-            listOf(r.ip,r.port.toString(),r.transport,r.product,r.version,r.time).joinToString(",") { v ->
-                val safe = if(v.firstOrNull() in listOf('=','+','-','@','\t','\r')) "'" + v else v
-                "\"" + safe.replace("\"","\"\"") + "\""
-            }
-        }
+        val q=runCatching { buildFilterQuery(settings) }.getOrDefault("")
+        val n=reportCount ?: count ?: 0
+        val p=(n.toLong()+99L)/100L
+        val payload=if(json) JSONObject().put("query",q).put("matchingRecords",n).put("estimatedPages",p)
+            .put("localImages",photos.size).toString(2)
+        else "query,matching_records,estimated_pages,local_images\n\"" + q.replace("\"","\"\"") + "\"," + n + "," + p + "," + photos.size
         context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"; putExtra(Intent.EXTRA_TEXT,payload)
+            type="text/plain";putExtra(Intent.EXTRA_TEXT,payload)
         },"Export report"))
     }
     fun start() {
         if(busy) return
-        busy = true; finished = false; completed = 0; repeatHits = 0; received = 0
-        results = emptyList(); logs = listOf("Starting registered-network indexed search.")
-        val snapshot = settings
-        val maxRows = (limit.toIntOrNull() ?: 100).coerceIn(1,1000)
-        val wait = (delayMs.toLongOrNull() ?: 1500).coerceIn(1000,30000)
-        val stopAt = (threshold.toIntOrNull() ?: 85).coerceIn(1,100)
-        job = scope.launch {
-            val seen = mutableSetOf<String>()
+        busy=true;finished=false;reportCount=null;logs=listOf("Requesting aggregate search count.")
+        val snapshot=settings
+        job=scope.launch {
             try {
-                for(p in 1..pages) {
-                    ensureActive()
-                    logs = logs + ("Requesting page " + p)
-                    val rows = withContext(Dispatchers.IO) { client.page(snapshot,p) }
-                    ensureActive()
-                    completed = p
-                    var repeats = 0
-                    for(row in rows) {
-                        received++
-                        val fresh = seen.add(row.id)
-                        if(!fresh) { repeatHits++; repeats++ }
-                        if((fresh || !duplicates) && results.size < maxRows) results = results + row
-                    }
-                    logs = logs + ("Page " + p + ": " + rows.size + " records, " + repeats + " repeats.")
-                    if(rows.isEmpty() || results.size >= maxRows) break
-                    if(stopRepeats && repeats * 100.0 / rows.size >= stopAt) {
-                        logs = logs + "Repeat threshold reached."; break
-                    }
-                    if(p < pages) delay(wait)
-                }
-                logs = logs + "Processing complete."
-            } catch(e: CancellationException) { logs = logs + "Stopped by user."; throw e }
-              catch(e: Exception) { logs = logs + (e.message?.take(180) ?: "Request failed.") }
-            finally { busy = false; finished = true }
+                val n=withContext(Dispatchers.IO) { client.count(snapshot) }
+                ensureActive()
+                reportCount=n; count=n
+                logs=logs+("Count complete: "+n+" matching service records.")
+                finished=true
+            } catch(e:CancellationException) { logs=logs+"Stopped by user.";throw e }
+              catch(e:Exception) { logs=logs+(e.message?.take(180) ?: "Request failed.") }
+            finally { busy=false }
         }
     }
     val titles = listOf("Search builder","Search configuration","Device & image options","Live processing","Results & gallery","Final report")
     val available = count?.let { (it.toLong() + 99L).div(100L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt() } ?: 0
-    val maxPages = available.coerceIn(1,10)
     val filtersPreview = runCatching { buildFilterQuery(settings) }.getOrNull()
-    val query = runCatching { buildScopedQuery(settings) }.getOrNull()
+    val query = filtersPreview?.takeIf { it.isNotBlank() }
     val scroll = rememberScrollState()
     LaunchedEffect(step) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().background(Bg).padding(18.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
@@ -396,7 +267,7 @@ private fun GuidedExposure() {
                             Text(tab,fontSize=20.sp,fontWeight=FontWeight.Bold)
                             if(items.isEmpty()) Text("Nothing saved yet.",color=Muted)
                             items.forEach { s ->
-                                Text(listOf(s.country,s.city,s.keyword,s.filters.entries.joinToString(" · ") { (k,v) -> (filterNames[k] ?: k) + ": " + v }).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "All services in authorized scope" },color=Ink)
+                                Text(listOf(s.country,s.city,s.keyword,s.filters.entries.joinToString(" · ") { (k,v) -> (filterNames[k] ?: k) + ": " + v }).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "Search preset" },color=Ink)
                                 Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                                     OutlinedButton(enabled=!busy,onClick={choose(s)}) { Text("Use") }
                                     OutlinedButton(onClick={favourites=if(s in favourites) favourites-s else favourites+s;persist()}) { Text(if(s in favourites) "Unstar" else "Star") }
@@ -408,27 +279,6 @@ private fun GuidedExposure() {
                     } else {
                         Panel {
                             StepHeading(1,"Build your search")
-                            Text("Registered network",fontWeight=FontWeight.Bold)
-                            Text(monitorStatus,color=Muted,fontSize=12.sp)
-                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(enabled=!monitorBusy&&!busy,onClick={refreshNetworks()},modifier=Modifier.weight(1f)) { Text("Refresh networks") }
-                                OutlinedButton(enabled=!busy,onClick={runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse("https://monitor.shodan.io/"))) }.onFailure { monitorStatus="Open Shodan Monitor in your browser." }},modifier=Modifier.weight(1f)) { Text("Manage networks") }
-                            }
-                            var rangeOpen by remember { mutableStateOf(false) }
-                            Box {
-                                OutlinedButton(enabled=monitored.isNotEmpty()&&!busy&&!monitorBusy,onClick={rangeOpen=true},modifier=Modifier.fillMaxWidth()) {
-                                    Text(monitored.firstOrNull { it.cidr==settings.ip }?.let { it.name + " · " + it.cidr } ?: "Select network")
-                                }
-                                DropdownMenu(expanded=rangeOpen,onDismissRequest={rangeOpen=false},modifier=Modifier.heightIn(max=300.dp)) {
-                                    monitored.forEach { r -> DropdownMenuItem(text={Text(r.name+" · "+r.cidr)},onClick={
-                                        authorized=false; invalidate(settings.copy(ip=r.cidr)); rangeOpen=false
-                                    }) }
-                                }
-                            }
-                            if(settings.ip.isNotBlank()) Row(verticalAlignment=Alignment.CenterVertically) {
-                                Checkbox(authorized,{authorized=it;count=null;status=""},enabled=!busy&&!monitorBusy)
-                                Text("I own or have permission to assess this network",fontSize=14.sp)
-                            }
                             CountryPicker(settings.country,busy) { invalidate(settings.copy(country=it,city="")) }
                             RememberField("City (optional)",settings.city,history.map { it.city },busy) { invalidate(settings.copy(city=it)) }
                             Text("Tap to add filters",fontWeight=FontWeight.Bold)
@@ -463,15 +313,15 @@ private fun GuidedExposure() {
                             Surface(shape=RoundedCornerShape(12.dp),color=Tray) {
                                 Text(url ?: filtersPreview?.let { if(it.isBlank()) "No optional filters selected." else it } ?: "Check the filter values.",Modifier.padding(12.dp),fontSize=12.sp,color=Ink)
                             }
-                            if(url==null) Text("Select a registered network to generate the URL.",color=Muted,fontSize=12.sp)
+                            if(url==null) Text("Select a filter or enter a keyword to generate the URL.",color=Muted,fontSize=12.sp)
                             Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(enabled=url!=null&&!busy,onClick={url?.let { clipboard.setText(AnnotatedString(it)) }},modifier=Modifier.weight(1f)) { Text("Copy URL") }
-                                OutlinedButton(enabled=!busy,onClick={invalidate(SearchSettings());selected=emptySet();authorized=false},modifier=Modifier.weight(1f)) { Text("Reset") }
+                                OutlinedButton(enabled=!busy,onClick={invalidate(SearchSettings());selected=emptySet()},modifier=Modifier.weight(1f)) { Text("Reset") }
                             }
-                            OutlinedButton(enabled=query!=null&&authorized&&!busy&&!monitorBusy,onClick={
+                            OutlinedButton(enabled=query!=null&&!busy,onClick={
                                 val s=settings; busy=true;count=null;status="Checking syntax and count…"
                                 scope.launch {
-                                    try { val (scoped,n)=withContext(Dispatchers.IO){client.count(s)};settings=scoped;count=n;pages=1;status="Query accepted by Shodan." }
+                                    try { val n=withContext(Dispatchers.IO){client.count(s)};count=n;status="Query accepted by Shodan." }
                                     catch(e:Exception){status=e.message ?: "Could not count results."}
                                     finally {busy=false}
                                 }
@@ -479,34 +329,20 @@ private fun GuidedExposure() {
                             count?.let { Text(it.toString()+" matching records · "+available+" pages · count uses 0 query credits",color=Ok,fontWeight=FontWeight.Bold) }
                             if(status.isNotBlank()) Text(status,color=Muted,fontSize=13.sp)
                             CheckLine("Remember search configuration",rememberSearch){rememberSearch=it}
-                            OutlinedButton(enabled=filtersPreview!=null&&!busy,onClick={val preset=settings.copy(ip="");favourites=(listOf(preset)+favourites.filterNot { it==preset }).take(50);persist()}) { Text("Save favourite") }
+                            OutlinedButton(enabled=query!=null&&!busy,onClick={val preset=settings;favourites=(listOf(preset)+favourites.filterNot { it==preset }).take(50);persist()}) { Text("Save favourite") }
                         }
                     }
                 }
                 2 -> Panel {
                     StepHeading(2,"Search configuration")
                     Text((count ?: 0).toString()+" matching records · "+available+" estimated pages",color=Teal,fontWeight=FontWeight.Bold)
-                    Text("Number of pages to retrieve (maximum "+maxPages+" in this build)",color=Muted)
-                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(12.dp)) {
-                        OutlinedButton(onClick={pages=(pages-1).coerceAtLeast(1)}){Text("−")}
-                        Text(pages.toString(),fontSize=28.sp,fontWeight=FontWeight.Bold,color=Teal,modifier=Modifier.weight(1f))
-                        OutlinedButton(onClick={pages=(pages+1).coerceAtMost(maxPages)}){Text("+")}
-                    }
-                    Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                        listOf(1,3,5,maxPages).distinct().filter { it<=maxPages }.forEach { p ->
-                            FilterChip(selected=pages==p,onClick={pages=p},label={Text(p.toString())})
-                        }
-                    }
-                    Text("Estimated upper credit cost: "+pages+" query credits",color=Muted)
-                    RememberField("Result limit (1–1000)",limit,emptyList(),false){limit=it}
-                    RememberField("Request delay (1000–30000 ms)",delayMs,emptyList(),false){delayMs=it}
-                    CheckLine("Remove duplicate services",duplicates){duplicates=it}
-                    CheckLine("Stop at repeat threshold",stopRepeats){stopRepeats=it}
-                    if(stopRepeats) RememberField("Repeat threshold (%)",threshold,emptyList(),false){threshold=it}
+                    Text("Estimated pages are informational (up to 100 records per page).",color=Muted)
+                    Text("Query credits for aggregate counts: 0",color=Ok,fontWeight=FontWeight.Bold)
+                    Text("This version reports aggregate search totals; it does not download lists of internet devices.",color=Muted,fontSize=13.sp)
                 }
                 3 -> Panel {
                     StepHeading(3,"Device & image options")
-                    Text("Indexed metadata only. Import snapshots you already have permission to view. This app does not log into discovered devices.",color=Muted,fontSize=14.sp)
+                    Text("Import images you already have permission to view.",color=Muted,fontSize=14.sp)
                     CheckLine("Enable local snapshot gallery",importImages){importImages=it}
                     if(importImages) {
                         CheckLine("Remove identical images",imageDuplicates){imageDuplicates=it}
@@ -517,14 +353,10 @@ private fun GuidedExposure() {
                 4 -> Panel {
                     StepHeading(4,"Live processing")
                     Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Stat("Pages",completed.toString()+"/"+pages,Modifier.weight(1f))
-                        Stat("Unique services",results.distinctBy { it.id }.size.toString(),Modifier.weight(1f))
+                        Stat("Matching records",(reportCount ?: count ?: 0).toString(),Modifier.weight(1f))
+                        Stat("Estimated pages",available.toString(),Modifier.weight(1f))
                     }
-                    Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                        Stat("Repeat hits",repeatHits.toString(),Modifier.weight(1f))
-                        Stat("Records",received.toString(),Modifier.weight(1f))
-                    }
-                    LinearProgressIndicator(progress={completed.toFloat()/pages},modifier=Modifier.fillMaxWidth(),color=Teal,trackColor=Tray)
+                    if(busy) LinearProgressIndicator(modifier=Modifier.fillMaxWidth(),color=Teal,trackColor=Tray)
                     Text("System logs",fontWeight=FontWeight.Bold)
                     Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
                         Text(logs.joinToString("\n").ifBlank { "Ready. Press Start." },Modifier.padding(12.dp),color=Ink,fontSize=13.sp)
@@ -536,17 +368,10 @@ private fun GuidedExposure() {
                 }
                 5 -> {
                     Panel {
-                        StepHeading(5,"Indexed results")
-                        Text("Records describe Shodan's index, not a guarantee of current reachability.",color=Muted,fontSize=12.sp)
-                        if(results.isEmpty()) Text("No results retained.",color=Muted)
-                        results.forEach { r ->
-                            Surface(shape=RoundedCornerShape(12.dp),color=Tray,modifier=Modifier.fillMaxWidth()) {
-                                Column(Modifier.padding(12.dp)) {
-                                    Text(r.ip+" · "+r.transport+"/"+r.port,fontWeight=FontWeight.Bold)
-                                    Text(listOf(r.product,r.version,r.time).filter { it.isNotBlank() }.joinToString(" · "),color=Muted,fontSize=12.sp)
-                                }
-                            }
-                        }
+                        StepHeading(5,"Search results")
+                        Text("Matching service records: "+(reportCount ?: count ?: 0),fontSize=20.sp,fontWeight=FontWeight.Bold,color=Teal)
+                        Text("Estimated pages: "+available,color=Muted)
+                        Text("Aggregate results only. Individual device addresses are not collected.",color=Muted,fontSize=12.sp)
                     }
                     if(importImages) Panel {
                         Text("Local snapshot gallery",fontSize=18.sp,fontWeight=FontWeight.Bold)
@@ -567,21 +392,21 @@ private fun GuidedExposure() {
                 6 -> Panel {
                     StepHeading(6,"Final report")
                     Text("Session finished",fontSize=22.sp,fontWeight=FontWeight.Bold,color=Teal)
-                    Text("Pages processed: "+completed+"\nRecords received: "+received+"\nUnique services: "+results.distinctBy { it.id }.size+"\nRepeat hits: "+repeatHits+"\nLocal images retained: "+photos.size)
+                    Text("Matching records: "+(reportCount ?: count ?: 0)+"\nEstimated pages: "+available+"\nLocal images retained: "+photos.size)
                     Text(logs.lastOrNull().orEmpty(),color=Muted)
                     OutlinedButton(onClick={share(false)},modifier=Modifier.fillMaxWidth()){Text("Share CSV")}
                     OutlinedButton(onClick={share(true)},modifier=Modifier.fillMaxWidth()){Text("Share JSON")}
-                    Text("Reports contain metadata only; imported photos are not included.",color=Muted,fontSize=12.sp)
+                    Text("Reports contain aggregate counts only; imported photos are not included.",color=Muted,fontSize=12.sp)
                 }
             }
         }
         Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
             if(step>1) OutlinedButton(enabled=!busy,onClick={step--},shape=RoundedCornerShape(14.dp),modifier=Modifier.height(56.dp)){Text("Back")}
-            Button(enabled=!busy && when(step){1->count!=null && count!!>0 && authorized && tab=="New search";4->finished;else->true},
+            Button(enabled=!busy && when(step){1->count!=null && tab=="New search";4->finished;else->true},
                 onClick={
                     if(step==1) save()
                     if(step==3) finished=false
-                    if(step==6) {step=1;authorized=false;count=null;status="";photos=emptyList();results=emptyList();finished=false;tab="New search"}
+                    if(step==6) {step=1;count=null;reportCount=null;status="";photos=emptyList();finished=false;tab="New search"}
                     else step++
                 },shape=RoundedCornerShape(16.dp),modifier=Modifier.weight(1f).height(56.dp),
                 colors=ButtonDefaults.buttonColors(containerColor=Tangerine,contentColor=Color(0xFF2A1100))) {
@@ -607,7 +432,7 @@ private fun GuidedExposure() {
 
 private fun readSettings(raw:String?):List<SearchSettings> = runCatching {
     val a=JSONArray(raw ?: "[]")
-    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let { o -> SearchSettings.parse(o).copy(ip="") } }
+    (0 until a.length()).mapNotNull { a.optJSONObject(it)?.let { o -> SearchSettings.parse(o) } }
 }.getOrDefault(emptyList())
 
 @Composable private fun Panel(content:@Composable ColumnScope.()->Unit) {
